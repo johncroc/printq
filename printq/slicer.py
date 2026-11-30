@@ -17,7 +17,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from . import config
+from . import config, thumbnail
 from .jobs import JobError
 
 PARTS = ("machine", "process", "filament")
@@ -141,8 +141,14 @@ def slice_ticket(ticket: dict, workdir: Path) -> dict:
     warnings += [str(w) for w in result.get("warnings", [])]
     if ticket.get("material") and _norm(used.get("filament_type", "")) != _norm(ticket["material"]):
         problems.append(f"ticket material {ticket['material']} but the filament preset is {used.get('filament_type')}")
+    # The command-line slicer cannot draw the preview its own settings ask for, so it is drawn here.
+    # Only for a good slice, and after the checks above: the picture changes nothing they read.
+    preview = {"added": False, "reason": "not drawn: the slice has problems"}
+    if not problems:
+        colour = used.get("filament_colour") or used.get("default_filament_colour")
+        preview = thumbnail.add_to_gcode(gcode, Path(ticket["model"]), colour, used.get("thumbnails"))
     return {
         "ok": not problems, "problems": problems, "warnings": warnings, "gcode": str(gcode),
-        "estimate": summary, "checked_settings": checked,
+        "estimate": summary, "checked_settings": checked, "thumbnail": preview,
         "settings": {k: used.get(k) for k in SHOWN_SETTINGS},
     }
