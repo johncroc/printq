@@ -677,3 +677,14 @@ def test_a_go_during_the_cool_down_ends_it_and_the_next_job_starts(shop, monkeyp
     assert started() == ["printq_job-2.gcode"]
     assert not [r for r in bedcheck.manifest() if r["label"] == "occupied"]   # the part was off: no "occupied" frame
     assert "ended early" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("announce, expected", [(True, 1), (False, 0)])
+def test_started_line_is_left_out_where_something_else_reports_the_start(shop, monkeypatch, announce, expected):
+    shop(announce_start=announce)
+    said = []
+    monkeypatch.setattr(tools.notify, "send", lambda text, *a, **kw: said.append(text) or True)
+    tools.check_bed("job-1")
+    tools.upload_job("job-1")
+    assert tools.start_job("job-1")["started"] is True
+    assert sum("Started" in text for text in said) == expected

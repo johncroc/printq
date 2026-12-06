@@ -26,6 +26,7 @@ Two files, both outside the repository, in `~/.config/printq/` (override with `P
 | `recheck_sec` | How often a bed that was not seen clear is looked at again (default 300). The job keeps its place in the queue and goes ahead by itself once the bed is clear; you are told once when the wait begins |
 | `cooldown_macro` | Name of a macro that keeps running after the print file has ended, for example a staged bed cool-down. It must expose a variable `active` (and may expose `stage` and `stages` with a `hold` in seconds each, used for the time estimate). While `active` is set the printer is not idle: no bed check, print or macro job starts, and a finished print is announced as "extrusion complete, entering cooldown" first and "ready to be cleared" only when the macro is done |
 | `telegram_chat` | Optional. Chat id for messages about this printer, in place of the main chat (see [Telegram](#telegram)) |
+| `announce_start` | Optional, default `true`. Set `false` to leave out the "Started" message when something else already reports each print start in the same chat. Macro jobs are always announced |
 | `inspect` | See [bed-check.md](bed-check.md#inspect-settings) |
 
 **`env`**, from [`config/env.example`](../config/env.example), mode 600:

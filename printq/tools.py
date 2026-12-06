@@ -272,7 +272,12 @@ def start_job(job_id: str) -> dict:
     # A macro job has no file to start: the queue sends its commands once the job is 'printing'.
     jobs.transition(job_id, "printing", started=time.time())
     sessions.open_(job_id)
-    notify.send(f"▶️ Started [{job_id}] {t['title']} on {t['printer']}", printer=t["printer"])
+    # Where another watcher already reports every print start in the printer's chat, a second line
+    # from the queue is noise. A macro job starts no print, so nothing else would announce it.
+    if cfg.get("announce_start", True) or _macro(t):
+        notify.send(f"▶️ Started [{job_id}] {t['title']} on {t['printer']}", printer=t["printer"])
+    else:
+        notify.log(f"started [{job_id}] on {t['printer']} (not announced: announce_start is off)")
     return {"started": True, "next": "launch is complete; stop here"}
 
 
