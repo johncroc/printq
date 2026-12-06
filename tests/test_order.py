@@ -63,7 +63,7 @@ def test_job_waits_for_its_spool_and_asks_once(shop, monkeypatch):
     jobs.update("job-1", held=True)
     queued("red-1", 40, "ASA", minute=1)
     said = []
-    monkeypatch.setattr(daemon.notify, "send", lambda text, photo=None: said.append(text))
+    monkeypatch.setattr(daemon.notify, "send", lambda text, photo=None, **kw: said.append(text))
     monkeypatch.setattr(moonraker, "spool", lambda cfg: BLACK)
     daemon.tick()
     jobs.update("red-1", next_try=0)
@@ -89,7 +89,7 @@ def test_no_spool_tracking_asks_only_when_the_filament_changes(shop, monkeypatch
     jobs.update("job-1", held=True)
     queued("red-1", 40, "ASA", minute=1)
     said = []
-    monkeypatch.setattr(daemon.notify, "send", lambda text, photo=None: said.append(text))
+    monkeypatch.setattr(daemon.notify, "send", lambda text, photo=None, **kw: said.append(text))
     daemon.tick()  # SPOOLMAN_URL is empty in the fixture: no spool is known
     assert jobs.state("red-1")["state"] == "queued" and any("no spool is recorded" in s for s in said)
     daemon.command("go", "red-1")

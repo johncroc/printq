@@ -25,6 +25,7 @@ Two files, both outside the repository, in `~/.config/printq/` (override with `P
 | `start_mode`, `veto_sec` | See [bed-check.md](bed-check.md#start-modes) |
 | `recheck_sec` | How often a bed that was not seen clear is looked at again (default 300). The job keeps its place in the queue and goes ahead by itself once the bed is clear; you are told once when the wait begins |
 | `cooldown_macro` | Name of a macro that keeps running after the print file has ended, for example a staged bed cool-down. It must expose a variable `active` (and may expose `stage` and `stages` with a `hold` in seconds each, used for the time estimate). While `active` is set the printer is not idle: no bed check, print or macro job starts, and a finished print is announced as "extrusion complete, entering cooldown" first and "ready to be cleared" only when the macro is done |
+| `telegram_chat` | Optional. Chat id for messages about this printer, in place of the main chat (see [Telegram](#telegram)) |
 | `inspect` | See [bed-check.md](bed-check.md#inspect-settings) |
 
 **`env`**, from [`config/env.example`](../config/env.example), mode 600:
@@ -33,7 +34,7 @@ Two files, both outside the repository, in `~/.config/printq/` (override with `P
 |---|---|
 | `PRINTQ_ORCA_BIN` | OrcaSlicer executable |
 | `PRINTQ_ANTHROPIC_API_KEY` | Claude API key for the bed-check judge |
-| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | The queue's bot and the chat it serves |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | The queue's bot and its main chat |
 | `PRINTQ_AGENT_MODEL` | Ollama model that drives the agent (default `gpt-oss:20b`) |
 | `PRINTQ_OLLAMA_URL` | Default `http://localhost:11434` |
 | `PRINTQ_VISION_MODEL`, `PRINTQ_SHADOW_VISION_MODEL` | See [bed-check.md](bed-check.md#the-judge) |
@@ -53,6 +54,16 @@ The queue needs its own bot. Telegram delivers updates to one consumer per bot, 
 3. Find the chat id: `curl -s "https://api.telegram.org/bot<token>/getUpdates"` and read `message.chat.id`. Put it in `env`.
 
 Only messages from that chat are obeyed. Without a token, messages go to `$PRINTQ_DATA/notify.log` and the same commands work from the CLI.
+
+### A chat per printer
+
+A printer can have a chat of its own, for example a group that already carries its status messages from another watcher. Add the queue's bot to that group and put the group's id in the printer's entry in `printers.json`:
+
+```json
+"telegram_chat": -1001234567890
+```
+
+Every message about a job on that printer then goes to that chat and not to the main one. Commands sent there are obeyed and answered there. The group may hold other bots with commands of their own, so in a printer's chat the queue answers only `/queue`, `/show` and the commands that act on a job, and stays silent on anything else, `/help` included. If the bot cannot post to a printer's chat (it was never added, or was removed), the message goes to the main chat instead.
 
 ## Commands
 

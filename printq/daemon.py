@@ -14,6 +14,10 @@ import traceback
 from . import agent, bedcheck, config, jobs, macro, moonraker, notify, order, sessions, tools, utilization
 
 TICK = 10
+# A printer's chat is shared with whatever else reports on that printer, and other bots there have
+# commands of their own (some with the same names). In such a chat only these are answered.
+PRINTER_CHAT_COMMANDS = {"queue", "list", "show", "hold", "release", "drop", "retry", "go", "clear", "occupied",
+                         *sessions.OUTCOMES}
 PREPARE_TRIES = 3  # runs of the prepare step before a job that never moved is handed to the operator
 RETRY_AFTER = 120  # seconds before a launch that ended back in 'queued' is tried again
 
@@ -168,8 +172,10 @@ def telegram_loop() -> None:
     while True:
         try:
             offset, commands = notify.poll(offset)
-            for cmd, arg in commands:
-                notify.send(safe_command(cmd, arg))
+            for cmd, arg, chat in commands:
+                if chat != config.env("TELEGRAM_CHAT_ID") and cmd not in PRINTER_CHAT_COMMANDS:
+                    continue
+                notify.send(safe_command(cmd, arg), chat=chat)
         except Exception as exc:  # noqa: BLE001
             notify.log(f"telegram poll failed: {exc}")
             time.sleep(15)
@@ -218,7 +224,7 @@ def _run_macro(job: dict) -> None:
         reason = "the queue restarted while this macro job was running; how far it got is unknown"
         jobs.transition(job_id, "needs_human", reason=reason, resume="queued", macro_started=0)
         notify.send(f"⚠️ Needs you [{job_id}] {job['title']} on {job['printer']}\n{reason}. Look at the printer, "
-                    f"then /retry_{job_id} = run all of it again, /drop_{job_id} = remove.")
+                    f"then /retry_{job_id} = run all of it again, /drop_{job_id} = remove.", printer=job["printer"])
         return
     jobs.update(job_id, macro_started=time.time())
 
@@ -255,7 +261,7 @@ def _watch_printing(job: dict) -> None:
             jobs.event(job["id"], "extrusion complete, cooling down")
             sessions.mark(job["id"], extrusion_end=True)
             notify.send(f"🧊 [{job['id']}] {t['title']} on {t['printer']}: print extrusion complete. Entering "
-                        f"cooldown phase, about {live.get('cooling_min_left', '?')} min. Do not clear the bed yet.")
+                        f"cooldown phase, about {live.get('cooling_min_left', '?')} min. Do not clear the bed yet.", printer=t["printer"])
         return
     if finished:
         bed = jobs.state(job["id"]).get("bed") or {}
@@ -269,11 +275,11 @@ def _watch_printing(job: dict) -> None:
             # "clear the bed" message and no "occupied" frame for the dataset.
             notify.send(f"✅ [{job['id']}] {t['title']} on {t['printer']}: done; the cool-down was ended early "
                         f"at your go-ahead.\nHow did the part come out? /success_{job['id']} "
-                        f"/partial_{job['id']} /failure_{job['id']} (kept with the print's record)")
+                        f"/partial_{job['id']} /failure_{job['id']} (kept with the print's record)", printer=t["printer"])
             return
         notify.send(f"✅ [{job['id']}] {t['title']} on {t['printer']}: print is ready to be cleared from the "
                     "build plate. The bed needs clearing before the next job.\nHow did the part come out? "
-                    f"/success_{job['id']} /partial_{job['id']} /failure_{job['id']} (kept with the print's record)")
+                    f"/success_{job['id']} /partial_{job['id']} /failure_{job['id']} (kept with the print's record)", printer=t["printer"])
         try:  # a frame of a bed that certainly holds a part: free training data
             shot = bedcheck.record(t["printer"], moonraker.snapshot(cfg),
                                    {"label_hint": "occupied", "job": job["id"], "z": live["position"][2],
@@ -285,7 +291,7 @@ def _watch_printing(job: dict) -> None:
         jobs.transition(job["id"], "needs_human", reason=f"print ended in printer state '{live['state']}'")
         sessions.note(job["id"], "anomalies", f"ended in printer state '{live['state']}'", by="printer")
         sessions.mark(job["id"], metrics_end=True, printer_result=live["state"])
-        notify.send(f"⚠️ [{job['id']}] {t['title']}: the print ended in state '{live['state']}'.")
+        notify.send(f"⚠️ [{job['id']}] {t['title']}: the print ended in state '{live['state']}'.", printer=t["printer"])
 
 
 def last_printed(printer: str, all_: list[dict]) -> dict | None:
@@ -331,7 +337,7 @@ def _spool_ready(job: dict, all_: list[dict]) -> bool:
                     f"Load {order.describe(job)} and make it the active spool"
                     + (f"; {same} queued jobs use it" if same > 1 else "") + ". The job goes ahead by itself once "
                     f"it is loaded. /go_{job['id']} = print with what is loaded now. /hold_{job['id']} = let the "
-                    "next job go first.")
+                    "next job go first.", printer=job["printer"])
         jobs.event(job["id"], f"waiting for a spool: {why}")
     jobs.update(job["id"], waiting_spool=why, next_try=time.time() + 60)
     return False

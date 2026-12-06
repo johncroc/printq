@@ -1,14 +1,19 @@
 """Operator notifications and commands over Telegram.
 
-printq uses its own bot (TELEGRAM_BOT_TOKEN) and one chat (TELEGRAM_CHAT_ID).
-Without a token every message is only logged, and the same commands are
-available from the CLI, so the queue works with no Telegram at all.
+printq uses its own bot (TELEGRAM_BOT_TOKEN). Messages go to TELEGRAM_CHAT_ID
+unless they are about a printer that names a chat of its own
+("telegram_chat" in printers.json), in which case they go there and only
+there. Commands are taken from all of those chats and answered where they
+were sent. Without a token every message is only logged, and the same
+commands are available from the CLI, so the queue works with no Telegram at
+all.
 """
 from __future__ import annotations
 
 import json
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -28,15 +33,24 @@ def _api(method: str, data: bytes, content_type: str, timeout: float = 40) -> di
         return json.load(r)
 
 
-def send(text: str, photo: Path | str | None = None) -> bool:
-    """Send a message (with a photo if given). Returns True if Telegram accepted it."""
-    log(f"notify: {text}" + (f" [photo {photo}]" if photo else ""))
-    config.DATA.mkdir(parents=True, exist_ok=True)
-    with open(config.DATA / "notify.log", "a") as f:  # the record of everything the operator was told
-        f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text}" + (f" [photo {photo}]" if photo else "") + "\n")
-    token, chat = config.env("TELEGRAM_BOT_TOKEN"), config.env("TELEGRAM_CHAT_ID")
-    if not token or not chat:
-        return False
+def printer_chats() -> dict[str, str]:
+    """Chat id -> printer name, for the printers that have a chat of their own."""
+    try:
+        return {str(cfg["telegram_chat"]): name for name, cfg in config.printers().items()
+                if cfg.get("telegram_chat")}
+    except (config.ConfigError, ValueError):
+        return {}
+
+
+def chat_for(printer: str | None) -> str:
+    """The chat a message about `printer` belongs in: its own if it has one, else the main chat."""
+    main = config.env("TELEGRAM_CHAT_ID")
+    if not printer:
+        return main
+    return next((chat for chat, name in printer_chats().items() if name == printer), main)
+
+
+def _deliver(chat: str, text: str, photo: Path | str | None) -> bool:
     for attempt in range(3):
         try:
             if photo and Path(photo).is_file():
@@ -53,26 +67,56 @@ def send(text: str, photo: Path | str | None = None) -> bool:
                 ok = _api("sendMessage", data, "application/x-www-form-urlencoded").get("ok")
             if ok:
                 return True
+        except urllib.error.HTTPError as exc:
+            log(f"telegram refused the message for chat {chat}: {exc}")
+            if exc.code in (400, 403):  # not a member of that chat, or it is gone: trying again changes nothing
+                return False
         except Exception as exc:  # noqa: BLE001
             log(f"telegram attempt {attempt + 1} failed: {exc}")
         time.sleep(3 * 2 ** attempt)
     return False
 
 
-def poll(offset: int) -> tuple[int, list[tuple[str, str]]]:
-    """Long-poll for commands. Returns (next offset, [(command, argument), ...]) from the configured chat."""
+def send(text: str, photo: Path | str | None = None, printer: str | None = None,
+         chat: str | None = None) -> bool:
+    """Send a message (with a photo if given). Returns True if Telegram accepted it.
+
+    `printer` sends it to that printer's chat when it has one; `chat` names the chat outright (the
+    reply to a command goes where the command came from). A message a printer's chat does not take
+    is sent to the main chat instead, so that nothing the operator must see is lost."""
+    log(f"notify: {text}" + (f" [photo {photo}]" if photo else ""))
+    config.DATA.mkdir(parents=True, exist_ok=True)
+    with open(config.DATA / "notify.log", "a") as f:  # the record of everything the operator was told
+        f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text}" + (f" [photo {photo}]" if photo else "") + "\n")
+    main = config.env("TELEGRAM_CHAT_ID")
+    target = chat or chat_for(printer)
+    if not config.env("TELEGRAM_BOT_TOKEN") or not target:
+        return False
+    if _deliver(target, text, photo):
+        return True
+    if main and target != main:
+        log(f"chat {target} did not take the message; sending it to the main chat")
+        return _deliver(main, text, photo)
+    return False
+
+
+def poll(offset: int) -> tuple[int, list[tuple[str, str, str]]]:
+    """Long-poll for commands. Returns (next offset, [(command, argument, chat id), ...]) from the main
+    chat and the printers' chats."""
     data = urllib.parse.urlencode({"offset": offset, "timeout": 50, "allowed_updates": '["message"]'}).encode()
     result = _api("getUpdates", data, "application/x-www-form-urlencoded", timeout=65).get("result", [])
     commands = []
+    chats = {config.env("TELEGRAM_CHAT_ID"), *printer_chats()}
     for u in result:
         offset = u["update_id"] + 1
         msg = u.get("message") or {}
         text = (msg.get("text") or "").strip()
-        if str((msg.get("chat") or {}).get("id")) != config.env("TELEGRAM_CHAT_ID") or not text.startswith("/"):
+        chat = str((msg.get("chat") or {}).get("id"))
+        if chat not in chats or not text.startswith("/"):
             continue
         head, _, arg = text[1:].partition(" ")
         head = head.split("@", 1)[0].lower()
         if "_" in head and not arg:  # the tappable form: /go_j12 means /go j12
             head, _, arg = head.partition("_")
-        commands.append((head, arg.strip()))
+        commands.append((head, arg.strip(), chat))
     return offset, commands
