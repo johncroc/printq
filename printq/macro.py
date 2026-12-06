@@ -69,7 +69,7 @@ def run(job_id: str) -> None:
         jobs.transition(job_id, "needs_human", reason=reason, resume="queued", macro_started=0)
         notify.send(f"⚠️ Needs you [{job_id}] {t['title']} on {t['printer']}\n{reason}\n"
                     "If it timed out, the printer may still be running that command. Heaters were told to turn off."
-                    f"{said}\n/retry_{job_id} = run all of it again. /drop_{job_id} = remove.")
+                    f"{said}\n/retry_{job_id} = run all of it again. /drop_{job_id} = remove.", printer=t["printer"])
     else:
         jobs.transition(job_id, "done")
-        notify.send(f"✅ Finished [{job_id}] {t['title']} on {t['printer']} in {took}.{said}")
+        notify.send(f"✅ Finished [{job_id}] {t['title']} on {t['printer']} in {took}.{said}", printer=t["printer"])

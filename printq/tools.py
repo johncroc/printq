@@ -137,7 +137,7 @@ def announce_job(job_id: str, note: str = "") -> dict:
     if note.strip():
         text += f"\n{note.strip()[:600]}"
     text += f"\n/hold_{job_id} to keep it from starting, /drop_{job_id} to remove it."
-    notify.send(text)
+    notify.send(text, printer=t["printer"])
     jobs.transition(job_id, "queued")
     return {"announced": True, "next": "prepare is complete; stop here"}
 
@@ -188,7 +188,7 @@ def check_bed(job_id: str) -> dict:
                     f"/go_{job_id} = the bed is clear now. /clear_{job_id} = it was already clear in this photo "
                     f"(recorded as the check's mistake). /occupied_{job_id} = the photo is right. "
                     f"/hold_{job_id} = stop looking.",
-                    result.get("frame"))
+                    result.get("frame"), printer=t["printer"])
     jobs.update(job_id, bed=result, waiting_bed=result["verdict"], next_try=time.time() + again)
     return {"verdict": result["verdict"], "reason": result["reason"],
             "next": f"do not upload or start, and do not escalate: the operator has been told and the queue "
@@ -250,12 +250,12 @@ def start_job(job_id: str) -> dict:
         seen = "Bed check: clear." if (st.get("bed") or {}).get("verdict") == "clear" else "No bed check: not needed."
         if mode == "confirm" and not vouched:
             notify.send(f"🟡 Ready [{job_id}]\n{summary}\n{seen} Send /go_{job_id} to start, "
-                        f"/hold_{job_id} to keep it.", photo)
+                        f"/hold_{job_id} to keep it.", photo, printer=t["printer"])
             jobs.transition(job_id, "awaiting_go")
             return {"started": False, "waiting_for": "the operator's /go", "next": "stop here"}
         if mode == "veto" and not vouched:
             wait = int(cfg.get("veto_sec", 120))
-            notify.send(f"🟢 Starting [{job_id}] in {wait} s\n{summary}\n{seen} /hold_{job_id} stops it.", photo)
+            notify.send(f"🟢 Starting [{job_id}] in {wait} s\n{summary}\n{seen} /hold_{job_id} stops it.", photo, printer=t["printer"])
             deadline = time.time() + wait
             while time.time() < deadline:
                 time.sleep(2)
@@ -272,7 +272,12 @@ def start_job(job_id: str) -> dict:
     # A macro job has no file to start: the queue sends its commands once the job is 'printing'.
     jobs.transition(job_id, "printing", started=time.time())
     sessions.open_(job_id)
-    notify.send(f"▶️ Started [{job_id}] {t['title']} on {t['printer']}")
+    # Where another watcher already reports every print start in the printer's chat, a second line
+    # from the queue is noise. A macro job starts no print, so nothing else would announce it.
+    if cfg.get("announce_start", True) or _macro(t):
+        notify.send(f"▶️ Started [{job_id}] {t['title']} on {t['printer']}", printer=t["printer"])
+    else:
+        notify.log(f"started [{job_id}] on {t['printer']} (not announced: announce_start is off)")
     return {"started": True, "next": "launch is complete; stop here"}
 
 
@@ -289,7 +294,7 @@ def escalate(job_id: str, reason: str) -> dict:
     photo = (st.get("bed") or {}).get("frame")
     notify.send(f"⚠️ Needs you [{job_id}] {t['title']} on {t['printer']}\n{reason.strip()[:800]}\n"
                 f"/go_{job_id} = I checked, the bed is clear, carry on. /retry_{job_id} = run it again. "
-                f"/drop_{job_id} = remove.", photo)
+                f"/drop_{job_id} = remove.", photo, printer=t["printer"])
     jobs.transition(job_id, "needs_human", reason=reason.strip()[:800], resume=st["state"])
     return {"escalated": True, "next": "stop here"}
 
