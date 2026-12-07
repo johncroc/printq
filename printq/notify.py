@@ -19,7 +19,16 @@ import urllib.request
 import uuid
 from pathlib import Path
 
+import re
+
 from . import config
+
+# The commands the queue offers in its messages. In a group, Telegram hands a bare /command to a bot in
+# privacy mode only if that bot posted last; another bot in the printer's chat (printer-hub) posting in
+# between swallowed it. /command@this_bot always reaches this bot, so the ones in messages carry it.
+OFFERED = ("go", "clear", "occupied", "hold", "release", "drop", "retry", "show", "success", "partial", "failure")
+_OFFERED_RE = re.compile(r"(?<![\w/.])(/(?:%s)(?:_[A-Za-z0-9_]*[A-Za-z0-9])?)(?![\w@])" % "|".join(OFFERED))
+_bot_name: str | None = None
 
 
 def log(text: str) -> None:
@@ -50,8 +59,29 @@ def chat_for(printer: str | None) -> str:
     return next((chat for chat, name in printer_chats().items() if name == printer), main)
 
 
+def bot_name() -> str:
+    """This bot's @username, asked of Telegram once; "" when it cannot be had."""
+    global _bot_name
+    if _bot_name is None:
+        try:
+            _bot_name = _api("getMe", b"", "application/x-www-form-urlencoded").get("result", {}).get("username", "")
+        except Exception as exc:  # noqa: BLE001
+            log(f"telegram getMe failed: {exc}")
+            return ""  # asked again next time
+    return _bot_name
+
+
+def address(text: str, chat: str) -> str:
+    """In a group chat (negative id), make every command the message offers name this bot."""
+    if not chat.startswith("-"):
+        return text
+    name = bot_name()
+    return _OFFERED_RE.sub(lambda m: f"{m.group(1)}@{name}", text) if name else text
+
+
 def _deliver(chat: str, text: str, photo: Path | str | None) -> str:
     """Send one message to one chat. Returns "chat:message_id" (what a reply to it is matched by), or ""."""
+    text = address(text, chat)
     for attempt in range(3):
         try:
             if photo and Path(photo).is_file():
