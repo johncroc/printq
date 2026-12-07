@@ -142,6 +142,42 @@ def announce_job(job_id: str, note: str = "") -> dict:
     return {"announced": True, "next": "prepare is complete; stop here"}
 
 
+MAX_CHECKS = 50  # camera checks kept per job for the operator's labels
+
+
+def remember_message(job_id: str, n: int, message: str) -> None:
+    """Note that Telegram message `message` ("chat:message_id") showed bed check `n` of the job, so that a
+    reply to it labels that check."""
+    checks = list(jobs.state(job_id).get("bed_checks") or [])
+    for c in checks:
+        if c.get("n") == n:
+            c["messages"] = [*c.get("messages", []), message]
+    jobs.update(job_id, bed_checks=checks)
+
+
+def find_check(job_id: str, number: str = "", reply: str = "") -> tuple[str, dict | None, str]:
+    """The bed check an operator's label is about: the one numbered `number`, else the one the replied-to
+    message showed, else the job's latest. Returns (job id, check or None, how it was chosen). With no
+    job id, a reply finds the job by itself."""
+    if reply:
+        for j in jobs.all_jobs():
+            if job_id and j["id"] != job_id:
+                continue
+            for c in j.get("bed_checks") or []:
+                if reply in c.get("messages", []):
+                    if number and str(c.get("n")) != number:
+                        break
+                    return j["id"], c, f"check {c['n']}, the photo replied to"
+    if not job_id:
+        return "", None, ""
+    st = jobs.state(job_id)
+    if number:
+        c = next((c for c in st.get("bed_checks") or [] if str(c.get("n")) == number), None)
+        return job_id, c, f"check {number}" if c else ""
+    bed = st.get("bed") or {}
+    return job_id, bed, f"check {bed['n']}, the latest" if bed.get("n") else "the latest check"
+
+
 def check_bed(job_id: str) -> dict:
     """Look at the printer's bed through its camera (moving the bed into view where the printer needs that).
     Returns verdict 'clear', 'occupied' or 'cannot_tell'. Allowed from 'queued' while the printer is idle."""
@@ -174,6 +210,12 @@ def check_bed(job_id: str) -> dict:
     except moonraker.PrinterError as exc:
         return {"refused": f"printer unreachable: {exc}. {IDLE_HINT}"}
     result["time"] = time.time()
+    # Every camera look is kept, numbered from 1, so that the operator's /clear or /occupied can name the
+    # one whose photo they saw: the queue may look again several times before they answer (j51).
+    checks = list(st.get("bed_checks") or [])
+    result["n"] = len(checks) + 1
+    checks.append(result)
+    jobs.update(job_id, bed_checks=checks[-MAX_CHECKS:])
     if result["verdict"] == "clear":
         jobs.transition(job_id, "bed_ok", bed=result, waiting_bed="")
         return {"verdict": "clear", "reason": result["reason"], "next": "upload_job"}
@@ -183,12 +225,16 @@ def check_bed(job_id: str) -> dict:
     if st.get("waiting_bed") != result["verdict"]:
         what = ("the bed still holds a part" if result["verdict"] == "occupied"
                 else "the camera could not tell whether the bed is clear")
-        notify.send(f"⏳ Waiting [{job_id}] {t['title']} on {t['printer']}\n{what}: {result['reason'][:500]}\n"
-                    f"Looking again every {again // 60} min; it goes ahead by itself once the bed is seen clear. "
-                    f"/go_{job_id} = the bed is clear now. /clear_{job_id} = it was already clear in this photo "
-                    f"(recorded as the check's mistake). /occupied_{job_id} = the photo is right. "
-                    f"/hold_{job_id} = stop looking.",
-                    result.get("frame"), printer=t["printer"])
+        n = result["n"]
+        sent = notify.send(f"⏳ Waiting [{job_id}] {t['title']} on {t['printer']} (check {n})\n{what}: "
+                           f"{result['reason'][:500]}\n"
+                           f"Looking again every {again // 60} min; it goes ahead by itself once the bed is seen clear. "
+                           f"/go_{job_id} = the bed is clear now. /clear_{job_id}_{n} = it was already clear in this "
+                           f"photo (recorded as the check's mistake). /occupied_{job_id}_{n} = the photo is right. "
+                           f"/hold_{job_id} = stop looking.",
+                           result.get("frame"), printer=t["printer"])
+        if sent:
+            remember_message(job_id, n, sent)
     jobs.update(job_id, bed=result, waiting_bed=result["verdict"], next_try=time.time() + again)
     return {"verdict": result["verdict"], "reason": result["reason"],
             "next": f"do not upload or start, and do not escalate: the operator has been told and the queue "
@@ -245,12 +291,16 @@ def start_job(job_id: str) -> dict:
             return {"refused": f"{why_not}. The job is back in the queue. {IDLE_HINT}"}
         mode = cfg.get("start_mode", "confirm")
         vouched = st.get("vouched_until", 0) > time.time()
-        photo = (st.get("bed") or {}).get("frame")
+        bed = st.get("bed") or {}
+        photo = bed.get("frame")
         summary = _summary(t, st["slice_report"])
-        seen = "Bed check: clear." if (st.get("bed") or {}).get("verdict") == "clear" else "No bed check: not needed."
+        seen = "Bed check: clear." if bed.get("verdict") == "clear" else "No bed check: not needed."
         if mode == "confirm" and not vouched:
-            notify.send(f"🟡 Ready [{job_id}]\n{summary}\n{seen} Send /go_{job_id} to start, "
-                        f"/hold_{job_id} to keep it.", photo, printer=t["printer"])
+            wrong = f" /occupied_{job_id}_{bed['n']} = the photo shows something." if bed.get("n") and photo else ""
+            sent = notify.send(f"🟡 Ready [{job_id}]\n{summary}\n{seen} Send /go_{job_id} to start, "
+                               f"/hold_{job_id} to keep it.{wrong}", photo, printer=t["printer"])
+            if sent and bed.get("n"):
+                remember_message(job_id, bed["n"], sent)
             jobs.transition(job_id, "awaiting_go")
             return {"started": False, "waiting_for": "the operator's /go", "next": "stop here"}
         if mode == "veto" and not vouched:

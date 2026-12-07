@@ -50,7 +50,7 @@ def test_a_refusal_is_not_retried(sent, monkeypatch):
 
     monkeypatch.undo()
     monkeypatch.setattr(notify, "_api", refuse)
-    assert notify._deliver("-200", "x", None) is False
+    assert notify._deliver("-200", "x", None) == ""
     assert calls == ["sendMessage"]
 
 
@@ -59,7 +59,7 @@ def test_commands_are_taken_from_printer_chats_with_their_origin(sent, monkeypat
                {"update_id": 2, "message": {"chat": {"id": 100}, "text": "/queue"}},
                {"update_id": 3, "message": {"chat": {"id": -999}, "text": "/drop j3"}}]
     monkeypatch.setattr(notify, "_api", lambda *a, **k: {"result": updates})
-    assert notify.poll(0) == (4, [("hold", "j3", "-200"), ("queue", "", "100")])
+    assert notify.poll(0) == (4, [("hold", "j3", "-200", ""), ("queue", "", "100", "")])
 
 
 def test_other_bots_commands_are_left_alone_in_a_printer_chat():

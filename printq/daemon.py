@@ -22,9 +22,23 @@ PREPARE_TRIES = 3  # runs of the prepare step before a job that never moved is h
 RETRY_AFTER = 120  # seconds before a launch that ended back in 'queued' is tried again
 
 
-def command(cmd: str, arg: str) -> str:
-    """Carry out one operator command and return the reply text. Shared by Telegram and the CLI."""
+def command(cmd: str, arg: str, reply: str = "") -> str:
+    """Carry out one operator command and return the reply text. Shared by Telegram and the CLI.
+
+    `reply` is the Telegram message the command answers ("chat:message_id"), if any: /clear and /occupied
+    label the bed check that message showed. They also take a check number (/clear j12 3); without
+    either they label the job's latest check."""
     job_id = arg.split()[0] if arg.split() else ""
+    target, how = None, ""
+    if cmd in ("clear", "occupied"):
+        number = arg.split()[1] if len(arg.split()) > 1 and arg.split()[1].isdigit() else ""
+        if job_id.isdigit() and reply:  # "/clear 3" in reply to a photo
+            job_id, number = "", job_id
+        found, target, how = tools.find_check(job_id, number, reply)
+        if number and not target:
+            return f"[{found or job_id}] has no bed check {number}." if (found or job_id) else \
+                f"/{cmd}: that message is not one of the queue's bed photos."
+        job_id = found or job_id
     if cmd in ("queue", "list"):
         all_ = jobs.all_jobs()
         rows = [j for j in all_ if j["state"] in ("printing", "needs_human")]
@@ -47,9 +61,9 @@ def command(cmd: str, arg: str) -> str:
         return bedcheck.dataset_report()
     if cmd in ("help", "start"):
         return ("/queue, /util [DAYS] [PRINTER] (share of time printing, and what the rest went on), /show ID, /hold ID, /release ID, /drop ID, /retry ID (run the step again), "
-                "/go ID (you checked the bed yourself: start it), /clear ID (the same, and the bed was already "
-                "clear in the photo the check sent: recorded as the check's mistake), /occupied ID (the bed holds something: recorded for "
-                "training, and stops a start the check allowed), /dataset (bed frames and labels collected), "
+                "/go ID (you checked the bed yourself: start it), /clear ID [N] (the same, and the bed was already "
+                "clear in the photo of check N: recorded as the check's mistake), /occupied ID [N] (the bed holds something: recorded for "
+                "training, and stops a start the check allowed). Sent as a reply to a bed photo, /clear and /occupied label that photo's check, /dataset (bed frames and labels collected), "
                 "/success ID, /partial ID, /failure ID [NOTE] (how the part came out)")
     if not job_id:
         return f"/{cmd} needs a job id; /queue lists them."
@@ -90,12 +104,13 @@ def command(cmd: str, arg: str) -> str:
         vouch = {"vouched_until": time.time() + 600, "held": False, "next_try": 0,
                  "bed": {"verdict": "clear", "reason": "operator vouched", "time": time.time(),
                          "frame": (st.get("bed") or {}).get("frame")}}
-        jobs.event(job_id, f"operator vouched for the bed (/go) while '{st['state']}'")
+        jobs.event(job_id, f"operator vouched for the bed (/{cmd}) while '{st['state']}'"
+                   + (f"; labels {how} clear" if cmd == "clear" and how else ""))
         if st["state"] in ("awaiting_go", "needs_human", "queued"):
             printer = jobs.ticket(job_id)["printer"]
             if cmd == "clear":
                 # "It was already clear in that photo": ground truth for the frames of the last check.
-                bedcheck.label_check(printer, st.get("bed"), "clear", "operator", job_id)
+                bedcheck.label_check(printer, target, "clear", "operator", job_id, note=f"/clear ({how})")
             try:  # either way the bed is clear now: a frame of it as it stands, wherever the bed is
                 cfg = config.printer(printer)
                 live = moonraker.status(cfg)["position"]
@@ -122,15 +137,17 @@ def command(cmd: str, arg: str) -> str:
     if cmd == "occupied":
         # The operator says the bed holds something. Ground truth for the last check's frames; and where
         # the judge had called that bed clear, the job must not start on its word.
-        bed = st.get("bed") or {}
-        if not bedcheck.label_check(jobs.ticket(job_id)["printer"], bed, "occupied", "operator", job_id):
+        bed = target or {}
+        if not bedcheck.label_check(jobs.ticket(job_id)["printer"], bed, "occupied", "operator", job_id,
+                                    note=f"/occupied ({how})"):
             return f"[{job_id}] has no bed check to label."
-        jobs.event(job_id, "operator says the bed is occupied (/occupied)")
-        if bed.get("verdict") == "clear" and st["state"] in ("queued", "bed_ok", "uploaded", "awaiting_go"):
+        jobs.event(job_id, f"operator says the bed is occupied (/occupied): labels {how}")
+        latest = (st.get("bed") or {}).get("check") == bed.get("check")
+        if latest and bed.get("verdict") == "clear" and st["state"] in ("queued", "bed_ok", "uploaded", "awaiting_go"):
             jobs.update(job_id, held=True, vouched_until=0)
             return (f"[{job_id}] recorded: the bed was occupied and the check called it clear. The job is on "
                     f"hold; /release_{job_id} once the bed is cleared.")
-        return f"[{job_id}] recorded: the bed is occupied."
+        return f"[{job_id}] recorded: the bed was occupied in {how}."
     return f"Unknown command /{cmd}. /help lists them."
 
 
@@ -160,9 +177,9 @@ def _end_cooldown(printer: str, for_job: str) -> str:
     return f"The cool-down on {printer} is stopped and the bed is held at {keep} °C."
 
 
-def safe_command(cmd: str, arg: str) -> str:
+def safe_command(cmd: str, arg: str, reply: str = "") -> str:
     try:
-        return command(cmd, arg)
+        return command(cmd, arg, reply)
     except (jobs.JobError, config.ConfigError, moonraker.PrinterError) as exc:
         return str(exc)
 
@@ -172,10 +189,10 @@ def telegram_loop() -> None:
     while True:
         try:
             offset, commands = notify.poll(offset)
-            for cmd, arg, chat in commands:
+            for cmd, arg, chat, reply in commands:
                 if chat != config.env("TELEGRAM_CHAT_ID") and cmd not in PRINTER_CHAT_COMMANDS:
                     continue
-                notify.send(safe_command(cmd, arg), chat=chat)
+                notify.send(safe_command(cmd, arg, reply), chat=chat)
         except Exception as exc:  # noqa: BLE001
             notify.log(f"telegram poll failed: {exc}")
             time.sleep(15)

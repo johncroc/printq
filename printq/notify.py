@@ -50,7 +50,8 @@ def chat_for(printer: str | None) -> str:
     return next((chat for chat, name in printer_chats().items() if name == printer), main)
 
 
-def _deliver(chat: str, text: str, photo: Path | str | None) -> bool:
+def _deliver(chat: str, text: str, photo: Path | str | None) -> str:
+    """Send one message to one chat. Returns "chat:message_id" (what a reply to it is matched by), or ""."""
     for attempt in range(3):
         try:
             if photo and Path(photo).is_file():
@@ -61,25 +62,25 @@ def _deliver(chat: str, text: str, photo: Path | str | None) -> bool:
                 parts += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"bed.jpg\"\r\n"
                           "Content-Type: image/jpeg\r\n\r\n").encode() + Path(photo).read_bytes()
                 parts += f"\r\n--{boundary}--\r\n".encode()
-                ok = _api("sendPhoto", parts, f"multipart/form-data; boundary={boundary}").get("ok")
+                answer = _api("sendPhoto", parts, f"multipart/form-data; boundary={boundary}")
             else:
                 data = urllib.parse.urlencode({"chat_id": chat, "text": text}).encode()
-                ok = _api("sendMessage", data, "application/x-www-form-urlencoded").get("ok")
-            if ok:
-                return True
+                answer = _api("sendMessage", data, "application/x-www-form-urlencoded")
+            if answer.get("ok"):
+                return f"{chat}:{(answer.get('result') or {}).get('message_id', '')}"
         except urllib.error.HTTPError as exc:
             log(f"telegram refused the message for chat {chat}: {exc}")
             if exc.code in (400, 403):  # not a member of that chat, or it is gone: trying again changes nothing
-                return False
+                return ""
         except Exception as exc:  # noqa: BLE001
             log(f"telegram attempt {attempt + 1} failed: {exc}")
         time.sleep(3 * 2 ** attempt)
-    return False
+    return ""
 
 
 def send(text: str, photo: Path | str | None = None, printer: str | None = None,
-         chat: str | None = None) -> bool:
-    """Send a message (with a photo if given). Returns True if Telegram accepted it.
+         chat: str | None = None) -> str:
+    """Send a message (with a photo if given). Returns "chat:message_id" if Telegram accepted it, else "".
 
     `printer` sends it to that printer's chat when it has one; `chat` names the chat outright (the
     reply to a command goes where the command came from). A message a printer's chat does not take
@@ -91,18 +92,20 @@ def send(text: str, photo: Path | str | None = None, printer: str | None = None,
     main = config.env("TELEGRAM_CHAT_ID")
     target = chat or chat_for(printer)
     if not config.env("TELEGRAM_BOT_TOKEN") or not target:
-        return False
-    if _deliver(target, text, photo):
-        return True
+        return ""
+    sent = _deliver(target, text, photo)
+    if sent:
+        return sent
     if main and target != main:
         log(f"chat {target} did not take the message; sending it to the main chat")
         return _deliver(main, text, photo)
-    return False
+    return ""
 
 
-def poll(offset: int) -> tuple[int, list[tuple[str, str, str]]]:
-    """Long-poll for commands. Returns (next offset, [(command, argument, chat id), ...]) from the main
-    chat and the printers' chats."""
+def poll(offset: int) -> tuple[int, list[tuple[str, str, str, str]]]:
+    """Long-poll for commands. Returns (next offset, [(command, argument, chat id, replied-to), ...]) from
+    the main chat and the printers' chats. `replied-to` is "chat:message_id" of the message the command
+    answers (as send() returned it), or "" when it is not a reply."""
     data = urllib.parse.urlencode({"offset": offset, "timeout": 50, "allowed_updates": '["message"]'}).encode()
     result = _api("getUpdates", data, "application/x-www-form-urlencoded", timeout=65).get("result", [])
     commands = []
@@ -116,7 +119,9 @@ def poll(offset: int) -> tuple[int, list[tuple[str, str, str]]]:
             continue
         head, _, arg = text[1:].partition(" ")
         head = head.split("@", 1)[0].lower()
-        if "_" in head and not arg:  # the tappable form: /go_j12 means /go j12
+        if "_" in head and not arg:  # the tappable form: /go_j12 means /go j12, /clear_j12_3 /clear j12 3
             head, _, arg = head.partition("_")
-        commands.append((head, arg.strip(), chat))
+            arg = arg.replace("_", " ")
+        reply = (msg.get("reply_to_message") or {}).get("message_id")
+        commands.append((head, arg.strip(), chat, f"{chat}:{reply}" if reply else ""))
     return offset, commands
