@@ -139,3 +139,20 @@ def test_export_folder_makes_one_draft_per_finished_file(site, tmp_path):
     time.sleep(0.5)
     stop.set()
     assert [d["status"] for d in desk.all_drafts(None)] == ["replaced", "open"]
+
+
+def test_open_gui_finds_the_screen_and_reports_a_program_that_dies(site, monkeypatch):
+    for key in desk.SCREEN:
+        monkeypatch.delenv(key, raising=False)
+
+    class Shown:
+        stdout = "PATH=/usr/bin\nDISPLAY=:7\nWAYLAND_DISPLAY=wayland-7\n"
+    monkeypatch.setattr(desk.subprocess, "run", lambda *a, **k: Shown())
+    env = desk.desktop_env()
+    assert env["DISPLAY"] == ":7" and env["WAYLAND_DISPLAY"] == "wayland-7"
+    desk.open_gui(["sh", "-c", 'test "$DISPLAY" = :7'], settle=5)  # exits 0: the screen reached the program
+    with pytest.raises(jobs.JobError, match="stopped at once"):
+        desk.open_gui(["sh", "-c", "echo cannot open display >&2; exit 1"], settle=5)
+    Shown.stdout = "PATH=/usr/bin\n"
+    with pytest.raises(jobs.JobError, match="no desktop session"):
+        desk.open_gui(["true"])

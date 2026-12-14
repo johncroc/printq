@@ -50,7 +50,8 @@ def test_a_refusal_is_not_retried(sent, monkeypatch):
 
     monkeypatch.undo()
     monkeypatch.setattr(notify, "_api", refuse)
-    assert notify._deliver("-200", "x", None) is False
+    monkeypatch.setattr(notify, "_bot_name", "")
+    assert notify._deliver("-200", "x", None) == ""
     assert calls == ["sendMessage"]
 
 
@@ -59,9 +60,19 @@ def test_commands_are_taken_from_printer_chats_with_their_origin(sent, monkeypat
                {"update_id": 2, "message": {"chat": {"id": 100}, "text": "/queue"}},
                {"update_id": 3, "message": {"chat": {"id": -999}, "text": "/drop j3"}}]
     monkeypatch.setattr(notify, "_api", lambda *a, **k: {"result": updates})
-    assert notify.poll(0) == (4, [("hold", "j3", "-200"), ("queue", "", "100")])
+    assert notify.poll(0) == (4, [("hold", "j3", "-200", ""), ("queue", "", "100", "")])
 
 
 def test_other_bots_commands_are_left_alone_in_a_printer_chat():
     assert "status" not in daemon.PRINTER_CHAT_COMMANDS and "help" not in daemon.PRINTER_CHAT_COMMANDS
     assert {"go", "hold", "success"} <= daemon.PRINTER_CHAT_COMMANDS
+
+
+def test_commands_offered_in_a_group_name_the_bot(monkeypatch):
+    monkeypatch.setattr(notify, "_bot_name", "q_bot")
+    text = ("/go_j53 = clear now. /clear_j53_1 = it was clear. /hold_j53. Photo /home/x/go_back/clear.jpg, "
+            "/go ID, /queue, /hold_j5@q_bot")
+    assert notify.address(text, "-200") == (
+        "/go_j53@q_bot = clear now. /clear_j53_1@q_bot = it was clear. /hold_j53@q_bot. Photo "
+        "/home/x/go_back/clear.jpg, /go@q_bot ID, /queue, /hold_j5@q_bot")
+    assert notify.address(text, "100") == text  # a private chat needs no address

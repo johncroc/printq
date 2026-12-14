@@ -387,6 +387,48 @@ def exported(path: Path) -> dict | None:
         return new_draft("export", path.name, path=path)
 
 
+SCREEN = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP")
+
+
+def desktop_env() -> dict:
+    """This process's environment, with the operator's screen added where it is missing.
+
+    As a user service the desk can start before anyone has logged in to the desktop, and then it never
+    learns where the screen is. The session tells the service manager when it starts, so ask there.
+    """
+    env = dict(os.environ)
+    if all(env.get(k) for k in SCREEN[:2]):
+        return env
+    try:
+        out = subprocess.run(["systemctl", "--user", "show-environment"], capture_output=True, text=True,
+                             timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return env
+    for line in out.splitlines():
+        key, _, value = line.partition("=")
+        if key in SCREEN and value and not env.get(key):
+            env[key] = value
+    return env
+
+
+def open_gui(cmd: list[str], settle: float = 3.0) -> None:
+    """Start a program on the operator's screen, and say so if it dies at once."""
+    env = desktop_env()
+    if not (env.get("DISPLAY") or env.get("WAYLAND_DISPLAY")):
+        raise jobs.JobError("no desktop session to open it in: log in to the desktop on this machine first")
+    config.DATA.mkdir(parents=True, exist_ok=True)
+    log = config.DATA / "desk-open-gui.log"
+    with open(log, "wb") as out:
+        proc = subprocess.Popen(cmd, start_new_session=True, env=env, stdout=out, stderr=subprocess.STDOUT)
+    try:
+        code = proc.wait(timeout=settle)
+    except subprocess.TimeoutExpired:
+        return  # still running: it is up
+    if code:
+        tail = log.read_text(errors="replace").strip().splitlines()[-1:] or ["no output"]
+        raise jobs.JobError(f"{Path(cmd[0]).name} stopped at once (exit {code}): {tail[0][:200]}")
+
+
 def announce(made: list[dict]) -> None:
     """Bring the confirmation to the operator: open the page, unless it is open already."""
     notify.log("desk: new export(s): " + ", ".join(d["name"] for d in made))
@@ -515,8 +557,7 @@ class Handler(BaseHTTPRequestHandler):
                 cmd = config.printer(data.get("printer", "")).get("orca_gui")
                 if not cmd:
                     raise jobs.JobError("printers.json has no 'orca_gui' command for that printer")
-                subprocess.Popen([os.path.expanduser(c) for c in cmd] + [draft["path"]], start_new_session=True,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                open_gui([os.path.expanduser(c) for c in cmd] + [draft["path"]])
                 return self.reply(200, {"opened": True})
             m = re.fullmatch(r"/api/job/([a-z0-9-]+)/(drop|hold|release)", url.path)
             if m:

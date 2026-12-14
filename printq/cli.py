@@ -66,9 +66,12 @@ def main() -> None:
     for name, text in (("show", "one job's details"), ("hold", "keep a job from starting"),
                        ("release", "undo hold"), ("drop", "remove a job"), ("retry", "run the failed step again"),
                        ("go", "you checked the bed yourself: start it"),
-                       ("clear", "like go, and the last check's photo already showed a clear bed"),
-                       ("occupied", "the bed holds something: label the last check, stop a start it allowed")):
-        sub.add_parser(name, help=text).add_argument("job_id")
+                       ("clear", "like go, and check N's photo (default the last) already showed a clear bed"),
+                       ("occupied", "the bed holds something: label check N (default the last), stop a start it allowed")):
+        sp = sub.add_parser(name, help=text)
+        sp.add_argument("job_id")
+        if name in ("clear", "occupied"):
+            sp.add_argument("note", nargs="?", default="", metavar="N", help="the bed check's number, from its message")
     ds = sub.add_parser("dataset", help="bed frames and labels collected; with a file name, write the manifest (CSV)")
     ds.add_argument("manifest", nargs="?")
     for name in ("success", "partial", "failure"):
@@ -111,7 +114,9 @@ def main() -> None:
         elif args.cmd == "util":
             print(daemon.safe_command("util", f"{args.days} {args.printer}"))
         else:
-            print(daemon.safe_command(args.cmd, " ".join([getattr(args, "job_id", ""), *getattr(args, "note", [])])))
+            note = getattr(args, "note", [])
+            note = [note] if isinstance(note, str) else note  # clear/occupied take one check number
+            print(daemon.safe_command(args.cmd, " ".join([getattr(args, "job_id", ""), *note]).strip()))
     except (jobs.JobError, config.ConfigError, moonraker.PrinterError, ValueError) as exc:
         sys.exit(f"printq: {exc}")
 
