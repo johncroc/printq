@@ -26,7 +26,8 @@ from . import config
 # The commands the queue offers in its messages. In a group, Telegram hands a bare /command to a bot in
 # privacy mode only if that bot posted last; another bot in the printer's chat (printer-hub) posting in
 # between swallowed it. /command@this_bot always reaches this bot, so the ones in messages carry it.
-OFFERED = ("go", "clear", "occupied", "hold", "release", "drop", "retry", "show", "success", "partial", "failure")
+OFFERED = ("go", "clear", "occupied", "hold", "release", "drop", "retry", "show", "success", "partial", "failure",
+           "reprint")
 _OFFERED_RE = re.compile(r"(?<![\w/.])(/(?:%s)(?:_[A-Za-z0-9_]*[A-Za-z0-9])?)(?![\w@])" % "|".join(OFFERED))
 _bot_name: str | None = None
 

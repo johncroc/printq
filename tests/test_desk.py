@@ -156,3 +156,45 @@ def test_open_gui_finds_the_screen_and_reports_a_program_that_dies(site, monkeyp
     Shown.stdout = "PATH=/usr/bin\n"
     with pytest.raises(jobs.JobError, match="no desktop session"):
         desk.open_gui(["true"])
+
+
+def test_a_finished_print_can_be_queued_again_from_the_page_and_by_command(site, tmp_path):
+    from printq import daemon
+    body, head = multipart(b"true")
+    site("/p/p1/api/files/local", body, {**head, "X-Api-Key": "k" * 32}, raw=True)
+    first = jobs.active()[-1]["id"]
+    for step in ("sliced", "queued", "bed_ok", "uploaded", "printing", "done"):
+        jobs.transition(first, step)
+    printed = site("/api/state")[1]["printed"]["p1"]
+    assert [j["id"] for j in printed] == [first] and printed[0]["title"] == "plate one"
+    code, out = site(f"/api/job/{first}/reprint", {})
+    second = jobs.ticket(out["job"])
+    assert code == 200 and second["id"] != first and jobs.state(second["id"])["state"] == "submitted"
+    assert second["file_sha256"] == jobs.ticket(first)["file_sha256"] and second["title"] == "plate one"
+    assert second["notes"].endswith(f"Printed again from {first}.")
+    assert site("/api/state")[1]["queued"][-1]["job"] == second["id"]  # the page offers to take it back out
+    # The file the slicer sent is gone: the copy the job itself kept is what gets printed, if it is the same.
+    kept = jobs.job_dir(first) / "slice"
+    kept.mkdir()
+    (kept / "plate_1.gcode").write_bytes(GCODE)
+    open(jobs.ticket(first)["file"], "wb").write(b"; something else\n")
+    said = daemon.safe_command("reprint", first.upper())  # as typed on a phone: /reprint J60
+    third = jobs.ticket(max(jobs.all_jobs(), key=lambda j: int(j["id"][1:]) if j["id"][1:].isdigit() else 0)["id"])
+    assert f"/drop_{third['id']}" in said and third["file"] == str(kept / "plate_1.gcode")
+    assert third["notes"].count("Printed again") == 1
+    (kept / "plate_1.gcode").write_bytes(b"; not it either\n")
+    assert "kept no copy" in daemon.safe_command("reprint", first)
+    assert "no such job" in daemon.safe_command("reprint", "j999")
+    assert site(f"/api/job/{first}/reprint", {}, {"X-Printq-Desk": ""})[0] == 403
+
+
+def test_a_model_that_changed_is_not_printed_again_as_if_it_were_the_same(site, tmp_path):
+    model = tmp_path / "part.stl"
+    model.write_text("solid a\nendsolid a\n")
+    first = jobs.submit({"title": "Part", "printer": "p1", "model": str(model), "presets": str(site.presets),
+                         "overrides": {"wall_loops": "4"}, "copies": 2})
+    again = jobs.ticket(jobs.reprint(first))
+    assert (again["overrides"], again["copies"], again["presets"]) == ({"wall_loops": "4"}, 2, str(site.presets))
+    model.write_text("solid b\nendsolid b\n")
+    with pytest.raises(jobs.JobError, match="has changed since"):
+        jobs.reprint(first)

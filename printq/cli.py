@@ -64,7 +64,8 @@ def main() -> None:
     ut.add_argument("days", nargs="?", default="1")
     ut.add_argument("printer", nargs="?", default="")
     for name, text in (("show", "one job's details"), ("hold", "keep a job from starting"),
-                       ("release", "undo hold"), ("drop", "remove a job"), ("retry", "run the failed step again"),
+                       ("release", "undo hold"), ("drop", "remove a job"),
+                       ("reprint", "queue an earlier job again, as it was: another copy"), ("retry", "run the failed step again"),
                        ("go", "you checked the bed yourself: start it"),
                        ("clear", "like go, and check N's photo (default the last) already showed a clear bed"),
                        ("occupied", "the bed holds something: label check N (default the last), stop a start it allowed")):

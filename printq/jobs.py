@@ -276,6 +276,41 @@ def submit(t: dict) -> str:
     return job_id
 
 
+def reprint(job_id: str) -> str:
+    """Queue an earlier job again, as it was, and return the new job's id.
+
+    The new job is an ordinary one: it is prepared, announced and gated like any other. A G-code job
+    prints the same bytes (from the job's own copy when the file it came from is gone or has changed);
+    a model is sliced again with the same preset set and overrides, and only if it is still the file
+    that was printed: a changed model is a new part, and belongs in a new ticket."""
+    old = ticket(job_id)
+    kind = old.get("kind") or "print"
+    new = {k: old[k] for k in fields(kind) if k in old}
+    new["kind"] = kind
+    if kind == "gcode":
+        source = Path(old["file"])
+        if not (source.is_file() and sha256(source) == old.get("file_sha256")):
+            kept = job_dir(job_id) / "slice" / "plate_1.gcode"
+            if not (kept.is_file() and sha256(kept) == old.get("file_sha256")):
+                raise JobError(f"[{job_id}] cannot be printed again: its G-code file is gone or has changed, "
+                               "and the job kept no copy of it")
+            new["file"] = str(kept)
+    elif kind == "print":
+        model = Path(old.get("model") or "")
+        if not model.is_file():
+            raise JobError(f"[{job_id}] cannot be printed again: its model file is gone ({model})")
+        if old.get("model_sha256") and sha256(model) != old["model_sha256"]:
+            raise JobError(f"[{job_id}] cannot be printed again: {model.name} has changed since. Queue the "
+                           "new version as a job of its own")
+    said = re.sub(r"\s*Printed again from \S+\.$", "", old.get("notes") or "")
+    new["notes"] = f"{said} Printed again from {job_id}.".strip()
+    new_id = submit(new)
+    update(new_id, reprint_of=job_id)
+    event(new_id, f"a reprint of {job_id}")
+    event(job_id, f"queued again as {new_id}")
+    return new_id
+
+
 def all_jobs() -> list[dict]:
     """Every job, oldest first, as {id, ticket fields..., state fields...}."""
     out = []

@@ -111,6 +111,9 @@
   .q li.change::before { content: none; }
   .q .swap { color: var(--accent); font-size: 12px; display: block; }
   .q .empty { color: var(--ink-3); font-size: 14px; padding-top: 6px; border-top: 1px solid var(--line); }
+  .q h4 { margin: 12px 0 0; font-size: 12.5px; font-weight: 600; color: var(--ink-3); }
+  .q ol.past li { align-items: center; }
+  .q ol.past button.b { padding: 4px 10px; font-size: 12.5px; white-space: nowrap; }
   .st { font-size: 12px; color: var(--ink-3); white-space: nowrap; }
   .st.printing { color: var(--ok); } .st.needs_human { color: var(--bad); }
   footer { margin-top: 44px; padding-top: 16px; border-top: 1px solid var(--line); color: var(--ink-3); font-size: 13px; }
@@ -349,8 +352,11 @@ function renderQueues() {
         <small>${esc(j.wants || (j.kind === "macro" ? "macro job" : "any filament"))}${j.time ? " · " + esc(j.time) : ""}${j.waiting ? " · waiting: " + esc(j.waiting).slice(0, 90) : ""}</small></span>
         <span class="st ${esc(j.state)}">${j.held ? "held" : esc(j.state.replace("_", " "))}</span></li>`;
     }
+    const past = ((S.printed || {})[name] || []).map(j => `<li><span class="t"><b>${esc(j.id)}</b> ${esc(j.title)}
+        <small>${esc(j.when)}${j.material ? " · " + esc(j.material) : ""}${j.time ? " · " + esc(j.time) : ""}</small></span>
+        <button type="button" class="b" data-reprint="${esc(j.id)}" ${BUSY.has("r" + j.id) ? "disabled" : ""}>Print again</button></li>`).join("");
     return `<div class="q"><h3>${esc(name)}</h3><div class="loaded">${sp ? `<span class="sw" ${sp.color_hex ? `style="--c:#${esc(sp.color_hex)}"` : ""}></span>loaded: ${esc(sp.vendor)} ${esc(sp.name)}, ${sp.remaining_g} g left`
-      : "no spool recorded as loaded"}</div>${rows.length ? `<ol>${out}</ol>` : `<div class="empty">Nothing queued.</div>`}</div>`;
+      : "no spool recorded as loaded"}</div>${rows.length ? `<ol>${out}</ol>` : `<div class="empty">Nothing queued.</div>`}${past ? `<h4>Printed lately</h4><ol class="past">${past}</ol>` : ""}</div>`;
   }).join("");
 }
 
@@ -386,6 +392,20 @@ document.addEventListener("input", ev => {
 document.addEventListener("click", async ev => {
   const drop = ev.target.closest("[data-drop]");
   if (drop) { await api(`/api/job/${drop.dataset.drop}/drop`, {}).then(r => say(r.said), e => say(e.message, true)); return refresh(); }
+  const again = ev.target.closest("[data-reprint]");
+  if (again) {
+    // Like Print: queueing a job takes a pointer, and one click queues one copy.
+    if (ev.detail === 0 || !ev.isTrusted) return say("Print again needs a mouse click or a tap, not the keyboard.", true);
+    const id = again.dataset.reprint;
+    if (BUSY.has("r" + id)) return;
+    BUSY.add("r" + id); renderQueues();
+    try {
+      const r = await api(`/api/job/${id}/reprint`, {});
+      say(r.said);
+    } catch (e) { say(e.message, true); }
+    finally { BUSY.delete("r" + id); }
+    return refresh();
+  }
   const card = ev.target.closest(".draft"); if (!card) return;
   const d = S.drafts.find(x => x.id === card.dataset.id), u = UI[d.id];
   const chip = ev.target.closest("[data-fil]");

@@ -19,6 +19,7 @@ A draft is only a file and three questions: which printer, which filament, which
 - **Offers the filament from inventory.** With `PRINTQ_SPOOLMAN_URL` set, the picker lists every filament with a spool on hand, grouped by material, and marks what is loaded on which printer. Materials the printer has no preset set for are shown but cannot be picked.
 - **Slices a preview.** Print is locked until the draft has been sliced with exactly the settings on screen, so the time and weight shown are the slicer's own. Changing a setting locks it again.
 - **Takes a pointer to print.** The Print button ignores the keyboard. After queueing, "Take it back out" drops the job.
+- **Prints it again.** Under each printer's queue, "Printed lately" lists its last five finished prints. "Print again" submits the same ticket as a new job (the same as `/reprint`, see [operations.md](operations.md)); it too takes a pointer, and can be taken back out.
 
 The picture is the STL as exported, in the orientation it will print. Supports and brim are not drawn. A part that needs orienting or supports belongs in the slicer: "Open in OrcaSlicer instead" runs the printer's `orca_gui` command on the file.
 

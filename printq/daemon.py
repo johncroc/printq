@@ -17,7 +17,7 @@ TICK = 10
 # A printer's chat is shared with whatever else reports on that printer, and other bots there have
 # commands of their own (some with the same names). In such a chat only these are answered.
 PRINTER_CHAT_COMMANDS = {"queue", "list", "show", "hold", "release", "drop", "retry", "go", "clear", "occupied",
-                         *sessions.OUTCOMES}
+                         "reprint", *sessions.OUTCOMES}
 PREPARE_TRIES = 3  # runs of the prepare step before a job that never moved is handed to the operator
 RETRY_AFTER = 120  # seconds before a launch that ended back in 'queued' is tried again
 
@@ -28,7 +28,7 @@ def command(cmd: str, arg: str, reply: str = "") -> str:
     `reply` is the Telegram message the command answers ("chat:message_id"), if any: /clear and /occupied
     label the bed check that message showed. They also take a check number (/clear j12 3); without
     either they label the job's latest check."""
-    job_id = arg.split()[0] if arg.split() else ""
+    job_id = arg.split()[0].lower() if arg.split() else ""  # ids are lower case; "/reprint J60" is typed by hand
     target, how = None, ""
     if cmd in ("clear", "occupied"):
         number = arg.split()[1] if len(arg.split()) > 1 and arg.split()[1].isdigit() else ""
@@ -64,9 +64,15 @@ def command(cmd: str, arg: str, reply: str = "") -> str:
                 "/go ID (you checked the bed yourself: start it), /clear ID [N] (the same, and the bed was already "
                 "clear in the photo of check N: recorded as the check's mistake), /occupied ID [N] (the bed holds something: recorded for "
                 "training, and stops a start the check allowed). Sent as a reply to a bed photo, /clear and /occupied label that photo's check, /dataset (bed frames and labels collected), "
-                "/success ID, /partial ID, /failure ID [NOTE] (how the part came out)")
+                "/success ID, /partial ID, /failure ID [NOTE] (how the part came out), "
+                "/reprint ID (queue that job again, as it was: another copy)")
     if not job_id:
         return f"/{cmd} needs a job id; /queue lists them."
+    if cmd == "reprint":
+        new = jobs.reprint(job_id)
+        t = jobs.ticket(new)
+        return (f"[{job_id}] {t['title']} is queued again as [{new}] on {t['printer']}. It is checked and "
+                f"announced like any job. /drop_{new} takes it back out.")
     st = jobs.state(job_id)
     if cmd in sessions.OUTCOMES:
         return sessions.outcome(job_id, cmd, " ".join(arg.split()[1:]))
@@ -292,11 +298,13 @@ def _watch_printing(job: dict) -> None:
             # "clear the bed" message and no "occupied" frame for the dataset.
             notify.send(f"✅ [{job['id']}] {t['title']} on {t['printer']}: done; the cool-down was ended early "
                         f"at your go-ahead.\nHow did the part come out? /success_{job['id']} "
-                        f"/partial_{job['id']} /failure_{job['id']} (kept with the print's record)", printer=t["printer"])
+                        f"/partial_{job['id']} /failure_{job['id']} (kept with the print's record)\n"
+                        f"Another copy: /reprint_{job['id']}", printer=t["printer"])
             return
         notify.send(f"✅ [{job['id']}] {t['title']} on {t['printer']}: print is ready to be cleared from the "
                     "build plate. The bed needs clearing before the next job.\nHow did the part come out? "
-                    f"/success_{job['id']} /partial_{job['id']} /failure_{job['id']} (kept with the print's record)", printer=t["printer"])
+                    f"/success_{job['id']} /partial_{job['id']} /failure_{job['id']} (kept with the print's record)\n"
+                    f"Another copy: /reprint_{job['id']}", printer=t["printer"])
         try:  # a frame of a bed that certainly holds a part: free training data
             shot = bedcheck.record(t["printer"], moonraker.snapshot(cfg),
                                    {"label_hint": "occupied", "job": job["id"], "z": live["position"][2],

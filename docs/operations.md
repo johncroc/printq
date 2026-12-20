@@ -83,6 +83,7 @@ In Telegram, the id can follow an underscore so the command is one tap: `/go_j12
 | `/success j12`, `/partial j12`, `/failure j12 [note]` | `printq success j12` ... | How the part came out, kept in the print's record |
 | `/retry j12` | `printq retry j12` | Run the step that stopped again |
 | `/drop j12` | `printq drop j12` | Remove the job |
+| `/reprint j12` | `printq reprint j12` | Queue that job again as a new job: another copy. A G-code job prints the same file (from the job's own copy if the original is gone); a model is sliced again with the same preset set and overrides, and is refused if the model file has changed since. The finish message offers it as `/reprint_j12` |
 
 ## Print records
 

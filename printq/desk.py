@@ -18,6 +18,9 @@ Print there is the confirmation. Sent with Upload, it waits here as a draft.
 
 Standard library only. Listens on localhost unless PRINTQ_DESK_BIND says
 otherwise; nothing here can start a print, it can only submit a ticket.
+
+A print that finished can be queued again from the page ("Print again"): the
+same ticket, submitted as a new job.
 """
 from __future__ import annotations
 
@@ -43,6 +46,7 @@ MODELS = (".stl", ".3mf", ".step", ".stp")
 GCODE = (".gcode", ".gco", ".g")
 PAGE = Path(__file__).with_name("desk.html")
 LOCK = threading.RLock()
+REPRINTS: list[dict] = []  # jobs queued again from the page, so that it can offer to take them back out
 PAGE_SEEN = 0.0  # when a browser last asked for the state: is the page open somewhere?
 
 
@@ -248,6 +252,19 @@ def queue_view(all_jobs: list[dict], printers: dict) -> dict:
     return out
 
 
+def printed_view(all_jobs: list[dict], each: int = 5) -> dict:
+    """Per printer, the prints that finished most recently, newest first: what "print it again" offers."""
+    out = {}
+    for name in config.printers():
+        rows = [j for j in all_jobs if j["printer"] == name and j["state"] == "done" and j["kind"] != "macro"]
+        rows.sort(key=lambda j: j.get("updated", 0), reverse=True)
+        out[name] = [{"id": j["id"], "title": j["title"], "kind": j["kind"], "material": j.get("material", ""),
+                      "when": time.strftime("%Y-%m-%d %H:%M", time.localtime(j.get("updated", 0))),
+                      "time": ((j.get("slice_report") or {}).get("estimate") or {}).get("time", "")}
+                     for j in rows[:each]]
+    return out
+
+
 def state() -> dict:
     global PAGE_SEEN
     PAGE_SEEN = time.time()
@@ -259,9 +276,10 @@ def state() -> dict:
             continue  # the export was deleted or moved: nothing left to print
         drafts.append({**d, "history": history(d)})
     recent = [d for d in all_drafts("queued") if time.time() - d.get("queued_at", 0) < 3600]
+    recent = sorted(recent + [r for r in REPRINTS if time.time() - r["queued_at"] < 3600], key=lambda d: d["queued_at"])
     return {"printers": printers, "filaments": cached("filaments", 20, spoolman_filaments), "drafts": drafts,
             "queued": [{"id": d["id"], "name": d["name"], "job": d.get("job")} for d in recent][-5:],
-            "queue": queue_view(all_jobs, printers), "slicer_door": bool(config.env("PRINTQ_DESK_KEY")),
+            "queue": queue_view(all_jobs, printers), "printed": printed_view(all_jobs), "slicer_door": bool(config.env("PRINTQ_DESK_KEY")),
             "watching": config.env("PRINTQ_DESK_WATCH")}
 
 
@@ -559,8 +577,15 @@ class Handler(BaseHTTPRequestHandler):
                     raise jobs.JobError("printers.json has no 'orca_gui' command for that printer")
                 open_gui([os.path.expanduser(c) for c in cmd] + [draft["path"]])
                 return self.reply(200, {"opened": True})
-            m = re.fullmatch(r"/api/job/([a-z0-9-]+)/(drop|hold|release)", url.path)
+            m = re.fullmatch(r"/api/job/([a-z0-9-]+)/(drop|hold|release|reprint)", url.path)
             if m:
+                if m.group(2) == "reprint":
+                    new = jobs.reprint(m.group(1))
+                    REPRINTS.append({"id": f"r{new}", "name": f"Another copy of {m.group(1)} "
+                                     f"({jobs.ticket(new)['title']})", "job": new, "queued_at": time.time()})
+                    del REPRINTS[:-20]
+                    notify.log(f"desk: {m.group(1)} queued again as {new}")
+                    return self.reply(200, {"job": new, "said": f"{m.group(1)} is in the queue again as {new}."})
                 return self.reply(200, {"said": daemon.safe_command(m.group(2), m.group(1))})
             self.reply(404, {"error": "not found"})
         except (jobs.JobError, config.ConfigError, ValueError, OSError) as exc:
