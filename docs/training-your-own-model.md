@@ -32,7 +32,7 @@ A row with a `check` applies to every frame of that check; a row with only a `fr
 | Source | When it is written | Label | How far to trust it |
 |---|---|---|---|
 | `operator` | `/clear ID`: the bed was already clear in the photo the check sent | `clear`, for the check | You looked. These are the judge's false alarms, the most useful frames there are. |
-| `operator` | `/raise ID`: nothing was in the way of raising the bed in the photo the check stopped on | `no_obstruction`, for that frame | You looked. It says the frame shows no object, not that the bed is clear. |
+| `operator` | `/raise ID`: nothing was in the way of raising the bed in the photo the check stopped on | `inconclusive`, for that frame | You looked. The frame does not settle whether the bed is clear; nothing in it was in the way of raising the bed. |
 | `operator` | `/occupied ID`: the photo is right, or the check called an occupied bed clear | `occupied`, for the check | You looked. If the check had said clear, the job is also put on hold. |
 | `operator` | `/go ID` or `/clear ID` | `clear`, for one fresh frame taken at that moment | You looked. The bed may be low or out of view in it. |
 | `print_end` | a print printq started has finished | `occupied`, for one frame | Certain: the part is there. |

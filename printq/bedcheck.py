@@ -243,9 +243,9 @@ def references(cfg: dict) -> dict:
     return out
 
 
-# What a frame really showed. "no_obstruction": the operator saw nothing in the way of raising the bed
-# for a closer look (/raise); not a statement that the bed is clear.
-LABELS = ("clear", "occupied", "no_obstruction")
+# What a frame really showed. "inconclusive": the frame does not settle whether the bed is clear, and
+# the operator saw nothing in it that is in the way of raising the bed for a closer look (/raise).
+LABELS = ("clear", "occupied", "inconclusive")
 # Where a label came from, strongest first. The operator looked at the bed; the machine knows a print
 # just finished on it; a print that ran to the end on a bed judged clear is only indirect evidence.
 SOURCES = ("operator", "print_end", "print_completed")
@@ -385,14 +385,14 @@ def _near(pos: list, xy: list, tol: float = 1.0) -> bool:
 
 
 NOMINAL_Z = 250.0  # what Klipper is told when the real Z is unknown: only there to make the raises legal
-VOUCHES = ("no_obstruction", "clear")
+VOUCHES = ("inconclusive", "clear")
 
 
 def check(cfg: dict, job_id: str = "", vouched: str = "") -> dict:
     """Run the bed check for one printer. Returns {verdict, reason, frame, steps, check, judged, z}.
 
     `vouched` is what the operator said of the frame the last check stopped on, and it covers the
-    first frame of this one, which shows the same bed: "no_obstruction" (/raise) lets the bed come up
+    first frame of this one, which shows the same bed: "inconclusive" (/raise) lets the bed come up
     one step past a frame judged an object or unsure, and "clear" (/clear) does the same and, with the
     bed already as high as it goes, is the verdict. Every later frame is judged afresh."""
     st = moonraker.status(cfg)
@@ -471,7 +471,7 @@ def check(cfg: dict, job_id: str = "", vouched: str = "") -> dict:
                     # looked at this bed and saw nothing in the way: take the nearest height, which the
                     # count still has to agree with, and let the raise go ahead on their word.
                     shape = {**shape, "state": "bed"}
-                    how = f"raise (the operator saw {vouch.replace('_', ' ')} in the last check's photo)"
+                    how = f"raise (the operator called the last check's photo {vouch})"
                 if shape["state"] == "unknown":
                     return result("cannot_tell", shape["reason"])
                 if shape["state"] == "below":
@@ -490,7 +490,7 @@ def check(cfg: dict, job_id: str = "", vouched: str = "") -> dict:
                 # higher than it says: the last raise is given up that much early.
                 at_top = z_est is not None and z_est - step < top + lib.step / 2
                 if vouch and view in ("object", "unsure") and (not at_top or vouch == "clear"):
-                    how = f"raise (the operator saw {vouch.replace('_', ' ')} in the last check's photo)"
+                    how = f"raise (the operator called the last check's photo {vouch})"
                     view, description = "bed_partial", f"the operator called the bed in this state {vouch} " \
                                                        f"(the judge: {description})"
                 if view == "unsure":
@@ -504,7 +504,7 @@ def check(cfg: dict, job_id: str = "", vouched: str = "") -> dict:
                                                  f"'{view}', not clear: {description}")
             else:
                 if vouch and view in ("object", "unsure"):
-                    how = f"raise (the operator saw {vouch.replace('_', ' ')} in the last check's photo)"
+                    how = f"raise (the operator called the last check's photo {vouch})"
                     view = "bed_clear" if vouch == "clear" else "bed_partial"
                     description = f"the operator called the bed in this state {vouch} (the judge: {description})"
                 # Bed height by camera, where the printer has reference frames. The bed is at inspection

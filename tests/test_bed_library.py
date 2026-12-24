@@ -222,7 +222,7 @@ def test_raise_brings_the_bed_up_one_step_and_the_check_carries_on_by_itself(swe
     assert jobs.state("job-1")["waiting_bed"] == "occupied" and STATE["true_z"] == 150
     assert "noted" in daemon.command("raise", "job-1 1")
     stopped = [r for r in bedcheck.manifest() if r["judge_view"] == "object"]
-    assert [(r["label"], r["label_source"]) for r in stopped] == [("no_obstruction", "operator")]
+    assert [(r["label"], r["label_source"]) for r in stopped] == [("inconclusive", "operator")]
     daemon.tick()
     assert jobs.state("job-1")["state"] == "printing" and 5 <= STATE["true_z"] < 17.5
 

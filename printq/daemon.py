@@ -116,13 +116,13 @@ def command(cmd: str, arg: str, reply: str = "") -> str:
         bed = target or {}
         if not bed.get("frame"):
             return f"[{job_id}] has no bed check photo to go by."
-        bedcheck.label(printer, "no_obstruction", "operator", frame=bed["frame"], job=job_id,
+        bedcheck.label(printer, "inconclusive", "operator", frame=bed["frame"], job=job_id,
                        judged=bed.get("judged", bed.get("verdict")), note=f"/raise ({how})")
         jobs.event(job_id, f"operator sees nothing in the way (/raise): labels the photo of {how}")
         if st["state"] != "queued" or (st.get("bed") or {}).get("check") != bed.get("check"):
             return (f"[{job_id}] recorded for {how}. Nothing is raised on it: it is not the job's latest check, "
                     "or the job is not waiting on one.")
-        jobs.update(job_id, frame_ok={"kind": "no_obstruction", "until": time.time() + 600}, next_try=0,
+        jobs.update(job_id, frame_ok={"kind": "inconclusive", "until": time.time() + 600}, next_try=0,
                     waiting_bed="")
         return (f"[{job_id}] noted. The bed comes up one step within a minute and is looked at again; from there "
                 "the check carries on by itself until it sees something or the bed is at the top.")
