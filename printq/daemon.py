@@ -16,7 +16,7 @@ from . import agent, bedcheck, config, jobs, macro, moonraker, notify, order, se
 TICK = 10
 # A printer's chat is shared with whatever else reports on that printer, and other bots there have
 # commands of their own (some with the same names). In such a chat only these are answered.
-PRINTER_CHAT_COMMANDS = {"queue", "list", "show", "hold", "release", "drop", "retry", "go", "clear", "occupied",
+PRINTER_CHAT_COMMANDS = {"queue", "list", "show", "hold", "release", "drop", "retry", "go", "clear", "occupied", "raise",
                          "reprint", *sessions.OUTCOMES}
 PREPARE_TRIES = 3  # runs of the prepare step before a job that never moved is handed to the operator
 RETRY_AFTER = 120  # seconds before a launch that ended back in 'queued' is tried again
@@ -25,12 +25,12 @@ RETRY_AFTER = 120  # seconds before a launch that ended back in 'queued' is trie
 def command(cmd: str, arg: str, reply: str = "") -> str:
     """Carry out one operator command and return the reply text. Shared by Telegram and the CLI.
 
-    `reply` is the Telegram message the command answers ("chat:message_id"), if any: /clear and /occupied
-    label the bed check that message showed. They also take a check number (/clear j12 3); without
-    either they label the job's latest check."""
+    `reply` is the Telegram message the command answers ("chat:message_id"), if any: /clear, /occupied
+    and /raise label the bed check that message showed. They also take a check number (/clear j12 3);
+    without either they label the job's latest check."""
     job_id = arg.split()[0].lower() if arg.split() else ""  # ids are lower case; "/reprint J60" is typed by hand
     target, how = None, ""
-    if cmd in ("clear", "occupied"):
+    if cmd in ("clear", "occupied", "raise"):
         number = arg.split()[1] if len(arg.split()) > 1 and arg.split()[1].isdigit() else ""
         if job_id.isdigit() and reply:  # "/clear 3" in reply to a photo
             job_id, number = "", job_id
@@ -61,9 +61,12 @@ def command(cmd: str, arg: str, reply: str = "") -> str:
         return bedcheck.dataset_report()
     if cmd in ("help", "start"):
         return ("/queue, /util [DAYS] [PRINTER] (share of time printing, and what the rest went on), /show ID, /hold ID, /release ID, /drop ID, /retry ID (run the step again), "
-                "/go ID (you checked the bed yourself: start it), /clear ID [N] (the same, and the bed was already "
-                "clear in the photo of check N: recorded as the check's mistake), /occupied ID [N] (the bed holds something: recorded for "
-                "training, and stops a start the check allowed). Sent as a reply to a bed photo, /clear and /occupied label that photo's check, /dataset (bed frames and labels collected), "
+                "/go ID (you checked the bed yourself: start it), /clear ID [N] (the bed was already clear in the "
+                "photo of check N: recorded as the check's mistake; where the bed is raised for the check it "
+                "carries on up and the job starts by itself, elsewhere it starts), /raise ID [N] (nothing is in "
+                "the way in that photo: raise the bed a step and look again), /occupied ID [N] (the bed holds "
+                "something: recorded for training, and stops a start the check allowed). Sent as a reply to a bed "
+                "photo, /clear, /raise and /occupied label that photo's check, /dataset (bed frames and labels collected), "
                 "/success ID, /partial ID, /failure ID [NOTE] (how the part came out), "
                 "/reprint ID (queue that job again, as it was: another copy)")
     if not job_id:
@@ -76,7 +79,7 @@ def command(cmd: str, arg: str, reply: str = "") -> str:
     st = jobs.state(job_id)
     if cmd in sessions.OUTCOMES:
         return sessions.outcome(job_id, cmd, " ".join(arg.split()[1:]))
-    if cmd in ("hold", "release", "drop", "retry", "go", "clear", "occupied"):
+    if cmd in ("hold", "release", "drop", "retry", "go", "clear", "occupied", "raise"):
         sessions.note(job_id, "interventions", cmd, detail=f"while '{st['state']}'")
     if cmd == "show":
         t = jobs.ticket(job_id)
@@ -105,6 +108,39 @@ def command(cmd: str, arg: str, reply: str = "") -> str:
             fresh["slice_report"] = None
         jobs.transition(job_id, back, **fresh)
         return f"[{job_id}] will run again from '{back}'."
+    if cmd == "raise":
+        # "Nothing is in the way in that photo": not a clear bed, but safe to bring up for a closer look.
+        printer = jobs.ticket(job_id)["printer"]
+        if not _raises_bed(printer):
+            return f"[{job_id}] the bed of {printer} is not moved for its check; /go_{job_id} if the bed is clear."
+        bed = target or {}
+        if not bed.get("frame"):
+            return f"[{job_id}] has no bed check photo to go by."
+        bedcheck.label(printer, "no_obstruction", "operator", frame=bed["frame"], job=job_id,
+                       judged=bed.get("judged", bed.get("verdict")), note=f"/raise ({how})")
+        jobs.event(job_id, f"operator sees nothing in the way (/raise): labels the photo of {how}")
+        if st["state"] != "queued" or (st.get("bed") or {}).get("check") != bed.get("check"):
+            return (f"[{job_id}] recorded for {how}. Nothing is raised on it: it is not the job's latest check, "
+                    "or the job is not waiting on one.")
+        jobs.update(job_id, frame_ok={"kind": "no_obstruction", "until": time.time() + 600}, next_try=0,
+                    waiting_bed="")
+        return (f"[{job_id}] noted. The bed comes up one step within a minute and is looked at again; from there "
+                "the check carries on by itself until it sees something or the bed is at the top.")
+    if cmd == "clear" and st["state"] == "queued" and _raises_bed(jobs.ticket(job_id)["printer"]):
+        # "The bed is clear in that photo", on a printer whose bed is raised for the check: the photo
+        # showed only what the camera could see from that height. The check carries on from there and the
+        # job starts by itself once the bed has been seen clear all the way up. /go starts it at once.
+        printer = jobs.ticket(job_id)["printer"]
+        bedcheck.label_check(printer, target, "clear", "operator", job_id, note=f"/clear ({how})")
+        _clear_frame(printer, job_id, cmd)
+        jobs.event(job_id, f"operator says the bed is clear (/clear) while '{st['state']}'"
+                   + (f"; labels {how} clear" if how else ""))
+        jobs.update(job_id, frame_ok={"kind": "clear", "until": time.time() + 600}, held=False, next_try=0,
+                    waiting_bed="")
+        ended = _end_cooldown(printer, job_id)
+        return (f"[{job_id}] noted. " + (f"{ended} " if ended else "")
+                + f"The check carries on from where it stopped, and the job starts by itself if the bed is seen "
+                  f"clear all the way up. /go_{job_id} starts it now.")
     if cmd in ("go", "clear"):
         # The operator vouches for the bed. Recorded with a short lifetime, then the normal gates apply.
         vouch = {"vouched_until": time.time() + 600, "held": False, "next_try": 0,
@@ -117,14 +153,7 @@ def command(cmd: str, arg: str, reply: str = "") -> str:
             if cmd == "clear":
                 # "It was already clear in that photo": ground truth for the frames of the last check.
                 bedcheck.label_check(printer, target, "clear", "operator", job_id, note=f"/clear ({how})")
-            try:  # either way the bed is clear now: a frame of it as it stands, wherever the bed is
-                cfg = config.printer(printer)
-                live = moonraker.status(cfg)["position"]
-                shot = bedcheck.record(printer, moonraker.snapshot(cfg),
-                                       {"job": job_id, "x": live[0], "y": live[1], "z": live[2]})
-                bedcheck.label(printer, "clear", "operator", frame=str(shot), job=job_id, note=f"/{cmd}")
-            except (moonraker.PrinterError, config.ConfigError):
-                pass
+            _clear_frame(printer, job_id, cmd)  # either way the bed is clear now
         if st["state"] == "awaiting_go":
             jobs.transition(job_id, "uploaded", **vouch)
             out = tools.start_job(job_id)
@@ -155,6 +184,26 @@ def command(cmd: str, arg: str, reply: str = "") -> str:
                     f"hold; /release_{job_id} once the bed is cleared.")
         return f"[{job_id}] recorded: the bed was occupied in {how}."
     return f"Unknown command /{cmd}. /help lists them."
+
+
+def _raises_bed(printer: str) -> bool:
+    """Is this a printer whose bed is raised into view for the check?"""
+    try:
+        return tools._raises(config.printer(printer))
+    except config.ConfigError:
+        return False
+
+
+def _clear_frame(printer: str, job_id: str, cmd: str) -> None:
+    """The operator says the bed is clear now: keep a frame of it as it stands, wherever the bed is."""
+    try:
+        cfg = config.printer(printer)
+        live = moonraker.status(cfg)["position"]
+        shot = bedcheck.record(printer, moonraker.snapshot(cfg),
+                               {"job": job_id, "x": live[0], "y": live[1], "z": live[2]})
+        bedcheck.label(printer, "clear", "operator", frame=str(shot), job=job_id, note=f"/{cmd}")
+    except (moonraker.PrinterError, config.ConfigError):
+        pass
 
 
 def _end_cooldown(printer: str, for_job: str) -> str:
@@ -351,6 +400,19 @@ def _spool_ready(job: dict, all_: list[dict]) -> bool:
         last = last_printed(job["printer"], all_)
         if last is None or order.needs(last) != order.needs(job):
             why = f"no spool is recorded as loaded on {job['printer']}, and the job needs {order.describe(job)}"
+    ask = f"Load {order.describe(job)} and make it the active spool"
+    if why is None and job.get("new_spool") and job.get("vouched_until", 0) <= time.time():
+        # A job marked to wait for a spool change: any spool but the one the last print started on.
+        last = last_printed(job["printer"], all_)
+        marked = "the job is marked to wait for a newly loaded spool"
+        if not isinstance(spool, dict):
+            why = f"{marked}, and no spool is recorded as loaded on {job['printer']}"
+        elif last is None or not last.get("spool_id"):
+            why = f"{marked}, and there is no record of the spool the last print on {job['printer']} used"
+        elif last["spool_id"] == spool["id"]:
+            why = (f"{marked}, and spool {spool['id']} ({spool.get('vendor', '')} {spool.get('name', '')}) is the "
+                   f"one [{last['id']}] printed with").replace("  ", " ")
+        ask = "Load the next spool and make it the active spool"
     if why is None:
         if job.get("waiting_spool"):
             jobs.update(job["id"], waiting_spool="")
@@ -359,8 +421,9 @@ def _spool_ready(job: dict, all_: list[dict]) -> bool:
         same = sum(1 for j in all_ if j["printer"] == job["printer"] and j["state"] == "queued"
                    and order.needs(j) == order.needs(job))
         notify.send(f"🧵 Spool change [{job['id']}] {job['title']} on {job['printer']}\n{why}.\n"
-                    f"Load {order.describe(job)} and make it the active spool"
-                    + (f"; {same} queued jobs use it" if same > 1 else "") + ". The job goes ahead by itself once "
+                    + ask
+                    + (f"; {same} queued jobs use it" if same > 1 and not job.get("new_spool") else "")
+                    + ". The job goes ahead by itself once "
                     f"it is loaded. /go_{job['id']} = print with what is loaded now. /hold_{job['id']} = let the "
                     "next job go first.", printer=job["printer"])
         jobs.event(job["id"], f"waiting for a spool: {why}")

@@ -143,6 +143,11 @@ def announce_job(job_id: str, note: str = "") -> dict:
 
 
 MAX_CHECKS = 50  # camera checks kept per job for the operator's labels
+UNTIL_TOLD = 10 * 365 * 86400  # seconds: a job that waits for the operator's word, not for a time
+
+
+def _raises(cfg: dict) -> bool:
+    return cfg.get("inspect", {}).get("mode") == "raise_bed"
 
 
 def remember_message(job_id: str, n: int, message: str) -> None:
@@ -206,7 +211,12 @@ def check_bed(job_id: str) -> dict:
             return {"verdict": "clear", "reason": "the operator vouched for the bed with /go", "next": "upload_job"}
         if not moonraker.status(cfg)["idle"]:
             return {"refused": f"printer is not idle. {IDLE_HINT}"}
-        result = bedcheck.check(cfg, job_id)
+        # What the operator said of the photo the last check stopped on (/raise, /clear) covers the first
+        # frame of this one, once.
+        said = st.get("frame_ok") or {}
+        if said:
+            jobs.update(job_id, frame_ok=None)
+        result = bedcheck.check(cfg, job_id, said.get("kind", "") if said.get("until", 0) > time.time() else "")
     except moonraker.PrinterError as exc:
         return {"refused": f"printer unreachable: {exc}. {IDLE_HINT}"}
     result["time"] = time.time()
@@ -219,26 +229,38 @@ def check_bed(job_id: str) -> dict:
     if result["verdict"] == "clear":
         jobs.transition(job_id, "bed_ok", bed=result, waiting_bed="")
         return {"verdict": "clear", "reason": result["reason"], "next": "upload_job"}
-    # Not clear: the job keeps its place and the queue looks again by itself. The operator hears about it
-    # once per wait (and again if the answer changes kind), not every time.
-    again = int(cfg.get("recheck_sec", 300))
+    # Not clear: the job keeps its place. An object on the bed ends the looking until the operator says
+    # what the photo shows: no later frame overrules a sighting. (`occupied_recheck_sec` in the printer's
+    # configuration brings back the look every so often, for a bed that is cleared without a word.)
+    # A check that could not tell looks again by itself. The operator hears about either once per wait
+    # (and again if the answer changes kind), not every time.
+    occupied = result["verdict"] == "occupied"
+    again = int(cfg.get("occupied_recheck_sec", 0) if occupied else cfg.get("recheck_sec", 300))
     if st.get("waiting_bed") != result["verdict"]:
-        what = ("the bed still holds a part" if result["verdict"] == "occupied"
-                else "the camera could not tell whether the bed is clear")
         n = result["n"]
-        sent = notify.send(f"⏳ Waiting [{job_id}] {t['title']} on {t['printer']} (check {n})\n{what}: "
-                           f"{result['reason'][:500]}\n"
-                           f"Looking again every {again // 60} min; it goes ahead by itself once the bed is seen clear. "
-                           f"/go_{job_id} = the bed is clear now. /clear_{job_id}_{n} = it was already clear in this "
-                           f"photo (recorded as the check's mistake). /occupied_{job_id}_{n} = the photo is right. "
-                           f"/hold_{job_id} = stop looking.",
+        where = f" with the bed at about Z={result['z']:g}" if result.get("z") is not None else ""
+        looking = (f"Looking again every {again // 60} min; it goes ahead by itself once the bed is seen clear."
+                   if again else "Nothing moves and nothing is looked at again until you answer.")
+        raise_ = (f"/raise_{job_id}_{n} = nothing is in the way in this photo: raise the bed a step and look "
+                  f"again. " if _raises(cfg) else "")
+        clear = ("it is clear in this photo (recorded as the check's mistake): carry on up and start by itself"
+                 if _raises(cfg) else "it was already clear in this photo (recorded as the check's mistake)")
+        sent = notify.send(("🛑 Bed check stopped" if occupied else "⏳ Waiting")
+                           + f" [{job_id}] {t['title']} on {t['printer']} (check {n})\n"
+                           + ("the check sees something on the bed" if occupied
+                              else "the camera could not tell whether the bed is clear")
+                           + f"{where}: {result['reason'][:500]}\n{looking} "
+                           f"/go_{job_id} = the bed is clear now: start. {raise_}/clear_{job_id}_{n} = {clear}. "
+                           f"/occupied_{job_id}_{n} = the photo is right. /hold_{job_id} = keep the job back.",
                            result.get("frame"), printer=t["printer"])
         if sent:
             remember_message(job_id, n, sent)
-    jobs.update(job_id, bed=result, waiting_bed=result["verdict"], next_try=time.time() + again)
+    jobs.update(job_id, bed=result, waiting_bed=result["verdict"],
+                next_try=time.time() + (again or UNTIL_TOLD))
     return {"verdict": result["verdict"], "reason": result["reason"],
-            "next": f"do not upload or start, and do not escalate: the operator has been told and the queue "
-                    f"will look at the bed again in {again // 60} minutes. Stop here"}
+            "next": "do not upload or start, and do not escalate: the operator has been told and "
+                    + (f"the queue will look at the bed again in {again // 60} minutes" if again
+                       else "the job waits for their answer") + ". Stop here"}
 
 
 def upload_job(job_id: str) -> dict:
@@ -320,7 +342,10 @@ def start_job(job_id: str) -> dict:
     except moonraker.PrinterError as exc:
         return {"refused": f"printer error: {exc}"}
     # A macro job has no file to start: the queue sends its commands once the job is 'printing'.
-    jobs.transition(job_id, "printing", started=time.time())
+    # The spool it starts on is kept: a later job marked `new_spool` waits for a different one.
+    loaded = None if _macro(t) else moonraker.spool(cfg)
+    jobs.transition(job_id, "printing", started=time.time(),
+                    spool_id=loaded["id"] if isinstance(loaded, dict) else None)
     sessions.open_(job_id)
     # Where another watcher already reports every print start in the printer's chat, a second line
     # from the queue is noise. A macro job starts no print, so nothing else would announce it.

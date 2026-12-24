@@ -65,6 +65,9 @@ FIELDS = {
                                     "filament id, \"label\": \"Polymaker PolyLite ASA Black\"}. The job waits "
                                     "until a spool of it is loaded, and the queue groups jobs by it so that "
                                     "spools are changed as seldom as possible. Empty: any spool of the material"),
+    "new_spool": (SLICED, False, False, "true: wait until a spool other than the one the last print on this "
+                                        "printer used is the active spool, then go ahead. For a run of the "
+                                        "same part in different colours without naming each colour"),
     "copies": (("print",), False, 1, "Number of copies to arrange on the plate"),
     "overrides": (("print",), False, {}, "OrcaSlicer settings to change for this job only, by Orca's own setting "
                                          "names. An unknown name fails the job"),
@@ -184,6 +187,8 @@ def validate_ticket(t: dict) -> dict:
     if not isinstance(fil, dict) or (fil and not (isinstance(fil.get("id"), int) and not isinstance(fil.get("id"), bool))):
         raise JobError("ticket: 'filament' must be an object with the Spoolman filament id, {\"id\": 12, \"label\": \"...\"}")
     out["filament"] = {"id": fil["id"], "label": str(fil.get("label", ""))[:120]} if fil else {}
+    if not isinstance(out["new_spool"], bool):
+        raise JobError("ticket: 'new_spool' must be true or false")
     if kind == "gcode":
         path = Path(t["file"]).expanduser()
         if not path.is_file():
@@ -324,7 +329,7 @@ def all_jobs() -> list[dict]:
             continue
         out.append({"id": path.name, "title": t["title"], "printer": t["printer"], "kind": t.get("kind", "print"),
                     "submitted": t.get("submitted", ""), "material": t.get("material", ""),
-                    "filament": t.get("filament") or {}, **s})
+                    "filament": t.get("filament") or {}, "new_spool": bool(t.get("new_spool")), **s})
     # Order of submission. Not the directory's timestamps: those move every time a file is added to a job.
     digits = lambda j: int(re.sub(r"\D", "", j["id"]) or 0)  # noqa: E731
     return sorted(out, key=lambda j: (j["submitted"], digits(j), j["id"]))

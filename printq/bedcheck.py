@@ -15,9 +15,16 @@ the gantry, so one more step is always safe while nothing is seen. The
 reported Z is not what stops it, because a bed whose motors were released can
 sink without Klipper noticing. The procedure never homes Z.
 
-Every frame is saved to the dataset directory with the verdicts of each
-judge, so the frames can later train a dedicated classifier
-(docs/training-your-own-model.md).
+Where the printer has a library of clear-bed frames by height (bedshape, made by
+`printq sweep`), the bed's height comes from its outline, whatever plate is on
+it, and is cross-checked against the count of the raises. The bed then rises
+all the way to the top of the library's travel, one judged frame per step, and
+is clear only when every frame on the way was. The first frame judged to show
+an object ends the check: nothing later overrules it but the operator.
+
+Every frame is saved to the dataset directory with what each judge said of it
+and what the check did next, so the frames can later train a dedicated
+classifier (docs/training-your-own-model.md).
 """
 from __future__ import annotations
 
@@ -29,7 +36,7 @@ import urllib.request
 from pathlib import Path
 from typing import Literal
 
-from . import bedlevel, config, moonraker
+from . import bedlevel, bedshape, config, moonraker
 
 VIEWS = ("bed_clear", "object", "bed_partial", "bed_not_visible", "unsure")
 TOOLHEADS = ("parked", "elsewhere", "not_visible")
@@ -77,6 +84,15 @@ CAPTIONS = {
              "bed as this reference does. Compare the bed surface with the reference and report anything "
              "on it that the reference does not show, however thin or flat, and wherever it lies, "
              "including at the corners and the edges of the frame.",
+    "same": "a reference showing this printer's own bed, completely empty, at about the height it has in "
+            "the live frame. Go by shape, not colour: the build plate may since have been swapped for one "
+            "of another colour or finish, and that is not an object. However little of the bed shows, down "
+            "to only its rear corner entering at the bottom of the frame, what the reference shows there "
+            'is the bed ("bed_partial", or "bed_clear" once the reference shows the bed as high as it '
+            'goes), never an "object". Report as an "object" anything the live frame shows on the bed, '
+            "above its edges or rising into view that the reference does not show, however thin or flat, "
+            "and wherever it lies, including at the corners and the edges of the frame. Marks left in the "
+            "plate's coating by earlier prints, with no thickness and no shadow, are not objects.",
 }
 ORDINALS = ("The first", "The second")
 TOOLHEAD = 'no park reference frame was given, so answer "not_visible".'
@@ -162,8 +178,8 @@ def judge_ollama(jpeg: bytes, context: str, model: str, reference: dict | None =
         return {"view": "unsure", "description": f"shadow judge failed: {exc}"[:200]}
 
 
-def record(printer: str, jpeg: bytes, row: dict) -> Path:
-    """Save a frame and append its row to the dataset index. Returns the frame path."""
+def save_frame(printer: str, jpeg: bytes) -> Path:
+    """Save a frame to the dataset directory. It is not in the dataset until `index_frame` lists it."""
     folder = config.DATASET / printer
     folder.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -173,10 +189,21 @@ def record(printer: str, jpeg: bytes, row: dict) -> Path:
         n += 1
         path = folder / f"{stamp}-{n}.jpg"
     path.write_bytes(jpeg)
+    return path
+
+
+def index_frame(printer: str, path: Path, row: dict) -> None:
+    """Append a saved frame's row to the dataset index."""
     with open(config.DATASET / "index.jsonl", "a") as f:
         f.write(json.dumps({"frame": str(path.relative_to(config.DATASET)), "printer": printer,
-                            "time": stamp, "t": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                            "time": path.stem[:15], "t": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                             **row}) + "\n")
+
+
+def record(printer: str, jpeg: bytes, row: dict) -> Path:
+    """Save a frame and append its row to the dataset index. Returns the frame path."""
+    path = save_frame(printer, jpeg)
+    index_frame(printer, path, row)
     return path
 
 
@@ -216,7 +243,9 @@ def references(cfg: dict) -> dict:
     return out
 
 
-LABELS = ("clear", "occupied")
+# What a frame really showed. "no_obstruction": the operator saw nothing in the way of raising the bed
+# for a closer look (/raise); not a statement that the bed is clear.
+LABELS = ("clear", "occupied", "no_obstruction")
 # Where a label came from, strongest first. The operator looked at the bed; the machine knows a print
 # just finished on it; a print that ran to the end on a bed judged clear is only indirect evidence.
 SOURCES = ("operator", "print_end", "print_completed")
@@ -275,6 +304,9 @@ def manifest() -> list[dict]:
                     "group": r.get("check") or r["frame"], "label": lab.get("label"),
                     "label_source": lab.get("source"), "judge_view": r.get("view"),
                     "judge_object_at": r.get("object_at"), "toolhead": r.get("toolhead"),
+                    "judge": r.get("judge"), "outcome": r.get("outcome"),
+                    "shape": (r.get("shape") or {}).get("state"), "shape_z": (r.get("shape") or {}).get("z"),
+                    "z_counted": r.get("z_counted"), "library": r.get("library"),
                     "bed_row": r.get("bed_row"), "bed_target_row": r.get("bed_target"), "step": r.get("step"),
                     "x": r.get("x"), "y": r.get("y"), "z": r.get("z"), "z_assumed": r.get("z_assumed"),
                     "homed": r.get("homed"), "last_file": r.get("last_file"),
@@ -303,19 +335,30 @@ def dataset_report() -> str:
     return "\n".join(lines)
 
 
-def look(cfg: dict, context: str, extra: dict) -> dict:
-    """Take one frame, judge it, measure it, record it.
-    Returns {view, description, frame, toolhead, object_at, row, target}. `row` is where the bed's far
-    edge sits in the frame and `target` where it sits at inspection height (bedlevel); both None when
-    the printer has no pair of reference frames. An object whose place is not reported counts as
-    "higher": the answer that permits no further motion."""
+def look(cfg: dict, context: str, extra: dict, lib: bedshape.Library | None = None,
+         expect: float | None = None) -> dict:
+    """Take one frame, judge it, measure it, save it.
+    Returns {view, description, frame, toolhead, object_at, row, target, shape, entry}. `row` is where
+    the bed's far edge sits in the frame and `target` where it sits at inspection height (bedlevel);
+    both None when the printer has no pair of reference frames. With a library, `shape` is its reading
+    of the frame (bedshape.Library.read) and the judge is shown the library's clear bed at that height
+    instead of the one clear reference. `entry` is the frame's row for the dataset index, which the
+    caller writes once it knows what it did about the frame. An object whose place is not reported
+    counts as "higher": the answer that permits no further motion."""
     blind = {"view": "unsure", "frame": None, "toolhead": "not_visible", "object_at": "higher",
-             "row": None, "target": None}
+             "row": None, "target": None, "shape": None, "entry": None}
     try:
         jpeg = moonraker.snapshot(cfg)
         reference = references(cfg)
-        gauge = bedlevel.Gauge(reference)
-        row = gauge.row(jpeg)
+        shape = row = target = None
+        if lib:
+            shape = lib.read(jpeg, expect)
+            reference.pop("clear", None)
+            if "z" in shape:
+                reference["same"] = lib.frame(shape["z"])
+        else:
+            gauge = bedlevel.Gauge(reference)
+            row, target = gauge.row(jpeg), gauge.target
     except (moonraker.PrinterError, OSError, ValueError) as exc:
         return {**blind, "description": f"no usable camera frame or reference frame: {exc}"}
     verdict = judge(jpeg, context, config.VISION_MODEL, reference)
@@ -324,14 +367,17 @@ def look(cfg: dict, context: str, extra: dict) -> dict:
     object_at = verdict.get("object_at") if verdict.get("object_at") in OBJECT_AT else "higher"
     row_ = {"judge": config.VISION_MODEL, "view": view, "toolhead": toolhead if "park" in reference else None,
             "object_at": object_at if view == "object" else None, "bed_row": row,
-            "bed_target": gauge.target, "refs": _refs_id(reference),
+            "bed_target": target, "refs": _refs_id(reference),
             "description": verdict.get("description", ""), **extra}
+    if lib:
+        row_.update(shape=shape, library=lib.id, z_counted=expect)
     if config.SHADOW_VISION_MODEL:
         shadow = judge(jpeg, context, config.SHADOW_VISION_MODEL, reference)
         row_["shadow"] = {"judge": config.SHADOW_VISION_MODEL, "view": shadow.get("view"),
                           "toolhead": shadow.get("toolhead") if "park" in reference else None}
-    return {"view": view, "description": row_["description"], "frame": record(cfg["name"], jpeg, row_),
-            "toolhead": toolhead, "object_at": object_at, "row": row, "target": gauge.target}
+    return {"view": view, "description": row_["description"], "frame": save_frame(cfg["name"], jpeg),
+            "toolhead": toolhead, "object_at": object_at, "row": row, "target": target, "shape": shape,
+            "entry": row_}
 
 
 def _near(pos: list, xy: list, tol: float = 1.0) -> bool:
@@ -339,10 +385,16 @@ def _near(pos: list, xy: list, tol: float = 1.0) -> bool:
 
 
 NOMINAL_Z = 250.0  # what Klipper is told when the real Z is unknown: only there to make the raises legal
+VOUCHES = ("no_obstruction", "clear")
 
 
-def check(cfg: dict, job_id: str = "") -> dict:
-    """Run the bed check for one printer. Returns {verdict, reason, frame, steps}."""
+def check(cfg: dict, job_id: str = "", vouched: str = "") -> dict:
+    """Run the bed check for one printer. Returns {verdict, reason, frame, steps, check, judged, z}.
+
+    `vouched` is what the operator said of the frame the last check stopped on, and it covers the
+    first frame of this one, which shows the same bed: "no_obstruction" (/raise) lets the bed come up
+    one step past a frame judged an object or unsure, and "clear" (/clear) does the same and, with the
+    bed already as high as it goes, is the verdict. Every later frame is judged afresh."""
     st = moonraker.status(cfg)
     if not st["idle"]:
         return {"verdict": "cannot_tell", "reason": f"printer is {st['state']}, not idle", "frame": None, "steps": 0}
@@ -350,121 +402,215 @@ def check(cfg: dict, job_id: str = "") -> dict:
     context = _context(st["file"], height)
     insp = cfg.get("inspect", {"mode": "static"})
     raising = insp.get("mode") == "raise_bed"
+    step = insp.get("step", 10)
+    try:
+        lib = bedshape.load(cfg) if raising else None
+    except bedshape.LibraryError as exc:
+        return {"verdict": "cannot_tell", "reason": str(exc), "frame": None, "steps": 0}
+    if insp.get("light_on_gcode"):
+        # A dark chamber cannot be judged. The operator allows the light to be switched on for any check.
+        try:
+            moonraker.gcode(cfg, insp["light_on_gcode"])
+        except moonraker.PrinterError:
+            pass  # the frame will say whether there is light
     frame, steps, placed, assumed = None, 0, False, False
     sighting, confirms = "", 0  # an object first seen entering at the bottom edge, and the raises spent on it
     last_row, stride = None, 0.0  # the bed's far edge in the previous frame, and how far one raise moved it
+    vouch = vouched if vouched in VOUCHES else ""
+    anchor = None        # library mode, Z unknown: (height the outline first gave, raises made by then)
+    unseen = 0           # library mode: raises made with the bed still out of view
+    parked_seen = False  # library mode: the camera has shown the toolhead at its park position
+    z_est = None         # library mode: the bed's height, the lower of outline and count
+    pending = None       # the last frame, until what was done about it is written to the index
 
     check_id = f"{cfg['name']}-{time.strftime('%Y%m%d-%H%M%S')}"  # ties this check's frames together
+
+    def log(outcome: str) -> None:
+        nonlocal pending
+        if pending:
+            index_frame(cfg["name"], pending["frame"], {**pending["entry"], "outcome": outcome})
+        pending = None
 
     def result(verdict: str, reason: str) -> dict:
         judged = verdict
         if sighting and verdict == "cannot_tell":
             # An object was seen and the confirming look could not be had: the sighting stands.
             verdict, reason = "occupied", f"{sighting} (could not confirm it closer: {reason})"
+        log(verdict)
         if assumed:
             # Z was only a placeholder for the relative raises. Release the motors so Klipper forgets
             # it: nothing may later trust that number, and the next print homes properly anyway.
             moonraker.gcode(cfg, "M84")
         return {"verdict": verdict, "reason": reason, "frame": str(frame) if frame else None, "steps": steps,
-                "check": check_id, "judged": judged}
+                "check": check_id, "judged": judged, "z": z_est}
 
-    while True:
-        now = moonraker.status(cfg)
-        pos = now["position"]
-        seen = look(cfg, context, {"job": job_id, "x": pos[0], "y": pos[1], "z": pos[2],
-                                   "homed": now["homed_axes"], "last_file": st["file"], "z_assumed": assumed,
-                                   "check": check_id, "step": steps, "last_height": height})
-        view, description, toolhead = seen["view"], seen["description"], seen["toolhead"]
-        frame = seen["frame"] or frame
+    try:
+        while True:
+            now = moonraker.status(cfg)
+            pos = now["position"]
+            real = not assumed and "z" in now["homed_axes"]  # Klipper knows where the bed is
+            counted = None
+            if lib:
+                counted = pos[2] if real else anchor[0] - step * (steps - anchor[1]) if anchor else None
+            seen = look(cfg, context, {"job": job_id, "x": pos[0], "y": pos[1], "z": pos[2],
+                                       "homed": now["homed_axes"], "last_file": st["file"], "z_assumed": assumed,
+                                       "check": check_id, "step": steps, "last_height": height}, lib, counted)
+            view, description, toolhead = seen["view"], seen["description"], seen["toolhead"]
+            frame = seen["frame"] or frame
+            pending = seen if seen["frame"] else None
+            how = "raise"
+            target = seen["target"]
 
-        # Bed height by camera, where the printer has reference frames. The bed is at inspection height
-        # once its far edge is within one raise of where the clear reference has it; it never goes past.
-        row, target = seen["row"], seen["target"]
-        if row is not None and last_row is not None and steps:
-            stride = max(stride, last_row - row)
-        last_row = row if row is not None else last_row
-        at_height = target is not None and row is not None \
-            and row - max(1.5 * stride, insp.get("stop_margin", 0.06)) <= target
-
-        if view == "bed_clear" and raising and target is not None and not at_height:
-            view = "bed_partial"  # nothing seen so far, but more of the bed shows from higher up
-        if view == "bed_clear" and not sighting:  # a sighting is never overruled by a later frame
-            return result("clear", description)
-        if view == "object":
-            # A top just entering at the bottom edge is far below the gantry. With the toolhead parked
-            # the bed may come up a little more for a better look before the verdict; anywhere else in
-            # the frame, or once the confirming raises are spent, the verdict is immediate.
-            if not raising or seen["object_at"] != "bottom_edge" or at_height \
-                    or confirms >= insp.get("object_confirm_steps", 1):
-                return result("occupied", description)
-            sighting, confirms = description, confirms + 1
-        elif sighting:
-            return result("occupied", f"{sighting} (the next frame was judged '{view}': {description})")
-        elif view == "unsure" or not raising:
-            return result("cannot_tell", description)
-        elif at_height:
-            return result("cannot_tell", f"the bed is at inspection height but was judged '{view}', not clear: "
-                                         f"{description}")
-
-        # The bed is not yet at inspection height and nothing is in the way. Raise it one step, if every
-        # guard allows it.
-        park, plan, z = insp["park_xy"], None, pos[2]
-        if not placed and "z" not in now["homed_axes"]:
-            # Motors were released after the last print. The bed may be raised only once the toolhead
-            # is known to be at the park position, clear of the bed. Klipper's Z is whatever it last
-            # knew; the bed may have sunk or been moved by hand since, so that number is worth nothing
-            # and Klipper is given a placeholder instead.
-            if _near(pos, park):
-                plan = "tell"
-            elif "also_from_xy" in insp and _near(pos, insp["also_from_xy"]) \
-                    and "x" in now["homed_axes"] and "y" in now["homed_axes"]:
-                plan = "move"
-            elif insp.get("unknown_position") == "home_xy" and not now["homed_axes"]:
-                # Klipper restarted and knows nothing. Homing X and Y proves where the toolhead is
-                # without moving the bed towards it.
-                plan = "home"
+            if lib:
+                # Height by outline. The count of the raises has to agree with it: a part standing
+                # above the bed's edge, or a bed that did not move, shows up as a disagreement.
+                shape = seen["shape"] or {"state": "unknown", "reason": description}
+                top = insp.get("top_z", 5)
+                if vouch and shape["state"] == "unknown" and "z" in shape:
+                    # The chamber is the known one and only the bed's outline fits nothing. The operator
+                    # looked at this bed and saw nothing in the way: take the nearest height, which the
+                    # count still has to agree with, and let the raise go ahead on their word.
+                    shape = {**shape, "state": "bed"}
+                    how = f"raise (the operator saw {vouch.replace('_', ' ')} in the last check's photo)"
+                if shape["state"] == "unknown":
+                    return result("cannot_tell", shape["reason"])
+                if shape["state"] == "below":
+                    if anchor or (real and pos[2] < lib.enter_z - 2 * step):
+                        return result("cannot_tell", f"by count the bed is at Z={counted:g} and should be in view, "
+                                                     "but the frame shows no bed")
+                    z_est = None
+                else:
+                    if counted is not None and abs(shape["z"] - counted) > insp.get("height_tolerance", 12):
+                        return result("cannot_tell", f"the bed's outline is the one it has at Z={shape['z']:g}, but "
+                                                     f"by count it is at Z={counted:g}")
+                    if not real and anchor is None:
+                        anchor = (shape["z"], steps)
+                    z_est = min(shape["z"], counted if counted is not None else shape["z"])
+                at_top = z_est is not None and z_est - step < top
+                if vouch and view in ("object", "unsure") and (not at_top or vouch == "clear"):
+                    how = f"raise (the operator saw {vouch.replace('_', ' ')} in the last check's photo)"
+                    view, description = "bed_partial", f"the operator called the bed in this state {vouch} " \
+                                                       f"(the judge: {description})"
+                if view == "unsure":
+                    return result("cannot_tell", description)
+                if view == "object":
+                    return result("occupied", description)
+                if at_top:
+                    if view in ("bed_clear", "bed_partial"):
+                        return result("clear", description)
+                    return result("cannot_tell", f"the bed is as high as it is taken (Z={z_est:g}) but was judged "
+                                                 f"'{view}', not clear: {description}")
             else:
-                return result("cannot_tell",
-                              f"toolhead reads {pos[:2]}, not the known park position, so not moving the bed")
-            if target is None:
-                # Neither Klipper nor the camera can say how high the bed is: nothing would stop the
-                # raise at the top but the judge alone.
-                return result("cannot_tell", "the bed's height is unknown (motors were released) and this "
-                                             "printer has no park_reference and clear_reference frames to "
-                                             "measure it by camera, so not moving the bed")
-            z = NOMINAL_Z
-        if plan in ("home", "move"):
-            # The toolhead is about to be put at the park position, so where the camera shows it now
-            # says nothing. Park it without moving the bed, then look again: the camera has to confirm
-            # the park before the first raise.
-            if plan == "home":
-                moonraker.gcode(cfg, insp.get("home_xy_gcode", "G28 X Y"))
-            moonraker.gcode(cfg, f"G90\nG1 X{park[0]} Y{park[1]} F3000\nM400")
-            moonraker.gcode(cfg, f"SET_KINEMATIC_POSITION X={park[0]} Y={park[1]} Z={NOMINAL_Z:g}")
-            assumed = placed = True
+                if vouch and view in ("object", "unsure"):
+                    how = f"raise (the operator saw {vouch.replace('_', ' ')} in the last check's photo)"
+                    view = "bed_clear" if vouch == "clear" else "bed_partial"
+                    description = f"the operator called the bed in this state {vouch} (the judge: {description})"
+                # Bed height by camera, where the printer has reference frames. The bed is at inspection
+                # height once its far edge is within one raise of where the clear reference has it; it
+                # never goes past.
+                row = seen["row"]
+                if row is not None and last_row is not None and steps:
+                    stride = max(stride, last_row - row)
+                last_row = row if row is not None else last_row
+                at_height = target is not None and row is not None \
+                    and row - max(1.5 * stride, insp.get("stop_margin", 0.06)) <= target
+
+                if view == "bed_clear" and raising and target is not None and not at_height:
+                    view = "bed_partial"  # nothing seen so far, but more of the bed shows from higher up
+                if view == "bed_clear" and not sighting:  # a sighting is never overruled by a later frame
+                    return result("clear", description)
+                if view == "object":
+                    # A top just entering at the bottom edge is far below the gantry. With the toolhead
+                    # parked the bed may come up a little more for a better look before the verdict;
+                    # anywhere else in the frame, or once the confirming raises are spent, the verdict is
+                    # immediate.
+                    if not raising or seen["object_at"] != "bottom_edge" or at_height \
+                            or confirms >= insp.get("object_confirm_steps", 1):
+                        return result("occupied", description)
+                    sighting, confirms = description, confirms + 1
+                elif sighting:
+                    return result("occupied", f"{sighting} (the next frame was judged '{view}': {description})")
+                elif view == "unsure" or not raising:
+                    return result("cannot_tell", description)
+                elif at_height:
+                    return result("cannot_tell", f"the bed is at inspection height but was judged '{view}', not "
+                                                 f"clear: {description}")
+
+            # The bed is not yet as high as it goes and nothing is in the way. Raise it one step, if
+            # every guard allows it.
+            park, plan, z = insp["park_xy"], None, pos[2]
+            if not placed and "z" not in now["homed_axes"]:
+                # Motors were released after the last print. The bed may be raised only once the toolhead
+                # is known to be at the park position, clear of the bed. Klipper's Z is whatever it last
+                # knew; the bed may have sunk or been moved by hand since, so that number is worth nothing
+                # and Klipper is given a placeholder instead.
+                if _near(pos, park):
+                    plan = "tell"
+                elif "also_from_xy" in insp and _near(pos, insp["also_from_xy"]) \
+                        and "x" in now["homed_axes"] and "y" in now["homed_axes"]:
+                    plan = "move"
+                elif insp.get("unknown_position") == "home_xy" and not now["homed_axes"]:
+                    # Klipper restarted and knows nothing. Homing X and Y proves where the toolhead is
+                    # without moving the bed towards it.
+                    plan = "home"
+                else:
+                    return result("cannot_tell",
+                                  f"toolhead reads {pos[:2]}, not the known park position, so not moving the bed")
+                if target is None and not lib:
+                    # Neither Klipper nor the camera can say how high the bed is: nothing would stop the
+                    # raise at the top but the judge alone.
+                    return result("cannot_tell", "the bed's height is unknown (motors were released) and this "
+                                                 "printer has no park_reference and clear_reference frames to "
+                                                 "measure it by camera, so not moving the bed")
+                z = NOMINAL_Z
+            if plan in ("home", "move"):
+                # The toolhead is about to be put at the park position, so where the camera shows it now
+                # says nothing. Park it without moving the bed, then look again: the camera has to confirm
+                # the park before the first raise.
+                log("parked the toolhead")
+                if plan == "home":
+                    moonraker.gcode(cfg, insp.get("home_xy_gcode", "G28 X Y"))
+                moonraker.gcode(cfg, f"G90\nG1 X{park[0]} Y{park[1]} F3000\nM400")
+                moonraker.gcode(cfg, f"SET_KINEMATIC_POSITION X={park[0]} Y={park[1]} Z={NOMINAL_Z:g}")
+                assumed = placed = True
+                time.sleep(insp.get("settle_sec", 2))
+                continue
+            # The toolhead is looked for in every frame; with a library, where only the bed moves from
+            # here on, once is enough.
+            if insp.get("park_reference") and toolhead != "parked" and not (lib and parked_seen):
+                return result("cannot_tell", f"the camera does not show the toolhead at its park position "
+                                             f"(it reads as '{toolhead}'; Klipper has it at X{pos[0]:g} Y{pos[1]:g}, "
+                                             f"homed '{now['homed_axes']}'), so not moving the bed")
+            parked_seen = True
+            # With the toolhead off the bed nothing is above a part that rises with it: while the camera
+            # sees nothing coming, one more step is always safe. The camera decides when to stop. A Z that
+            # Klipper really knows adds two limits of its own.
+            if lib:
+                if z_est is None:
+                    # Out of view, the only thing counted is how long that may last: the library knows
+                    # how far below the frame the bed can be. A camera that shows one old frame for
+                    # ever must not take the bed to the top.
+                    unseen += 1
+                    if unseen > (lib.bottom_z - lib.enter_z) / step + 2:
+                        return result("cannot_tell", f"the bed has not come into view after {unseen - 1} raises; "
+                                                     "by the library it should have")
+            elif not (assumed or plan):
+                floor = insp.get("stop_z", 1)
+                if height is not None:
+                    floor = max(floor, height + insp.get("object_margin", 20))
+                if z - step < floor:
+                    return result("cannot_tell", f"bed not judged clear at Z={z:g}; not raising it past Z={floor:g}")
+            if steps >= insp.get("max_steps", 26):
+                return result("cannot_tell", f"bed still not at inspection height after {steps} raises")
+            if plan:
+                assumed = True
+            if plan or (assumed and z - step < 5):
+                moonraker.gcode(cfg, f"SET_KINEMATIC_POSITION X={park[0]} Y={park[1]} Z={NOMINAL_Z:g}")
+            placed = True
+            log(how)
+            vouch = ""  # it covered the frame the bed has now moved on from
+            moonraker.gcode(cfg, f"G91\nG1 Z-{step} F600\nG90\nM400")
+            steps += 1
             time.sleep(insp.get("settle_sec", 2))
-            continue
-        if insp.get("park_reference") and toolhead != "parked":
-            return result("cannot_tell", f"the camera does not show the toolhead at its park position "
-                                         f"(it reads as '{toolhead}'; Klipper has it at X{pos[0]:g} Y{pos[1]:g}, "
-                                         f"homed '{now['homed_axes']}'), so not moving the bed")
-        # With the toolhead off the bed nothing is above a part that rises with it: while the camera sees
-        # nothing coming, one more step is always safe. The camera decides when to stop. A Z that Klipper
-        # really knows adds two limits of its own.
-        step = insp.get("step", 10)
-        if not (assumed or plan):
-            floor = insp.get("stop_z", 1)
-            if height is not None:
-                floor = max(floor, height + insp.get("object_margin", 20))
-            if z - step < floor:
-                return result("cannot_tell", f"bed not judged clear at Z={z:g}; not raising it past Z={floor:g}")
-        if steps >= insp.get("max_steps", 26):
-            return result("cannot_tell", f"bed still not at inspection height after {steps} raises")
-        if plan:
-            assumed = True
-        if plan or (assumed and z - step < 5):
-            moonraker.gcode(cfg, f"SET_KINEMATIC_POSITION X={park[0]} Y={park[1]} Z={NOMINAL_Z:g}")
-        placed = True
-        moonraker.gcode(cfg, f"G91\nG1 Z-{step} F600\nG90\nM400")
-        steps += 1
-        time.sleep(insp.get("settle_sec", 2))
+    finally:
+        log("error")
