@@ -92,7 +92,7 @@ def command(cmd: str, arg: str, reply: str = "") -> str:
         jobs.event(job_id, "held by operator")
         return f"[{job_id}] on hold. /release_{job_id} lets it run."
     if cmd == "release":
-        jobs.update(job_id, held=False, next_try=0, waiting_bed="")
+        jobs.update(job_id, held=False, next_try=0, waiting_bed="", bed_answered=False)
         return f"[{job_id}] released."
     if cmd == "drop":
         jobs.transition(job_id, "dropped", reason="dropped by operator")
@@ -123,7 +123,7 @@ def command(cmd: str, arg: str, reply: str = "") -> str:
             return (f"[{job_id}] recorded for {how}. Nothing is raised on it: it is not the job's latest check, "
                     "or the job is not waiting on one.")
         jobs.update(job_id, frame_ok={"kind": "inconclusive", "until": time.time() + 600}, next_try=0,
-                    waiting_bed="")
+                    waiting_bed="", bed_answered=True)
         return (f"[{job_id}] noted. The bed comes up one step within a minute and is looked at again; from there "
                 "the check carries on by itself until it sees something or the bed is at the top.")
     if cmd == "clear" and st["state"] == "queued" and _raises_bed(jobs.ticket(job_id)["printer"]):
@@ -136,7 +136,7 @@ def command(cmd: str, arg: str, reply: str = "") -> str:
         jobs.event(job_id, f"operator says the bed is clear (/clear) while '{st['state']}'"
                    + (f"; labels {how} clear" if how else ""))
         jobs.update(job_id, frame_ok={"kind": "clear", "until": time.time() + 600}, held=False, next_try=0,
-                    waiting_bed="")
+                    waiting_bed="", bed_answered=True)
         ended = _end_cooldown(printer, job_id)
         return (f"[{job_id}] noted. " + (f"{ended} " if ended else "")
                 + f"The check carries on from where it stopped, and the job starts by itself if the bed is seen "

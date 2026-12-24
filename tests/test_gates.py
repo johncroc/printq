@@ -537,7 +537,7 @@ def test_a_prepare_run_that_does_nothing_is_tried_again_before_asking_the_operat
 
 
 def test_an_occupied_bed_is_looked_at_again_until_it_is_clear_then_the_job_goes(shop, monkeypatch, capsys):
-    shop(occupied_recheck_sec=300)  # the older behaviour, for a printer configured to keep looking
+    shop(recheck_sec=300)
     monkeypatch.setattr(config, "VISION_MODEL", "fixed:object")
     launches = []
 
@@ -555,7 +555,7 @@ def test_an_occupied_bed_is_looked_at_again_until_it_is_clear_then_the_job_goes(
     assert len(launches) == 1                      # not before the five minutes are up
     jobs.update("job-1", next_try=0)
     daemon.tick()
-    assert len(launches) == 2 and capsys.readouterr().err.count("Bed check stopped [job-1]") == 1  # told once
+    assert len(launches) == 2 and capsys.readouterr().err.count("Waiting [job-1]") == 1  # told once
     monkeypatch.setattr(config, "VISION_MODEL", "fixed:bed_clear")
     jobs.update("job-1", next_try=0)
     daemon.tick()

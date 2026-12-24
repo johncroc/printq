@@ -196,17 +196,41 @@ def test_a_library_that_is_named_but_cannot_be_read_is_not_a_reason_to_fall_back
     assert out["verdict"] == "cannot_tell" and "library" in out["reason"] and STATE["gcode"] == []
 
 
-def test_an_occupied_bed_waits_for_the_operator_and_is_not_looked_at_again(swept, capsys):
-    bed_at(150, part="flat")
+def test_a_bed_that_still_holds_the_last_print_is_looked_at_again_until_it_is_cleared(swept, capsys):
+    bed_at(150, part="flat")  # the finished part, as after every print
     daemon.tick()
     st = jobs.state("job-1")
-    assert st["state"] == "queued" and st["waiting_bed"] == "occupied" and st["next_try"] - time.time() > 86400
-    moved = list(STATE["gcode"])
+    assert st["state"] == "queued" and st["waiting_bed"] == "occupied" and 290 < st["next_try"] - time.time() <= 300
     daemon.tick()
+    assert len(jobs.state("job-1")["bed_checks"]) == 1  # not before the five minutes are up
+    jobs.update("job-1", next_try=0)
     daemon.tick()
-    assert STATE["gcode"] == moved and len(jobs.state("job-1")["bed_checks"]) == 1
+    assert len(jobs.state("job-1")["bed_checks"]) == 2 and STATE["true_z"] == 150  # looked, moved nothing
     told = capsys.readouterr().err
-    assert told.count("Bed check stopped [job-1]") == 1 and "/raise_job-1_1" in told and "until you answer" in told
+    assert told.count("Waiting [job-1]") == 1 and "/raise_job-1_1" in told and "Looking again every 5 min" in told
+    STATE.pop("part")  # the part is taken off, without a word to the queue
+    jobs.update("job-1", next_try=0)
+    daemon.tick()
+    assert jobs.state("job-1")["state"] == "printing" and 5 <= STATE["true_z"] < 17.5
+
+
+def test_an_object_seen_after_the_operator_answered_waits_for_them_and_is_not_looked_at_again(swept, capsys):
+    bed_at(150, part="flat")
+    daemon.tick()
+    daemon.command("raise", "job-1")  # "nothing in the way": and one step up the check sees it again
+    daemon.tick()
+    st = jobs.state("job-1")
+    assert st["waiting_bed"] == "occupied, stopped" and st["next_try"] - time.time() > 86400
+    moved = list(STATE["gcode"])
+    jobs.update("job-1", next_try=0)  # even were the time up: the wait is for an answer, not for a time
+    daemon.tick()
+    st = jobs.state("job-1")
+    assert st["waiting_bed"] == "occupied, stopped" and st["next_try"] - time.time() > 86400
+    told = capsys.readouterr().err
+    assert told.count("Bed check stopped [job-1]") == 1 and "until you answer" in told
+    daemon.command("go", "job-1")
+    daemon.tick()
+    assert jobs.state("job-1")["state"] == "printing"
 
 
 def test_raise_brings_the_bed_up_one_step_and_the_check_carries_on_by_itself(swept, monkeypatch):
@@ -233,7 +257,7 @@ def test_raise_is_one_step_on_the_operators_word_and_the_next_frame_is_judged_af
     daemon.command("raise", "job-1")
     daemon.tick()
     st = jobs.state("job-1")
-    assert STATE["true_z"] == 140 and st["waiting_bed"] == "occupied" and len(st["bed_checks"]) == 2
+    assert STATE["true_z"] == 140 and st["waiting_bed"] == "occupied, stopped" and len(st["bed_checks"]) == 2
     assert not st.get("frame_ok")  # the word was for one photo
     daemon.tick()
     assert STATE["true_z"] == 140
@@ -267,7 +291,7 @@ def test_clear_carries_on_only_until_the_judge_sees_something_higher_up(swept):
     daemon.tick()
     daemon.command("clear", "job-1")
     daemon.tick()
-    assert jobs.state("job-1")["waiting_bed"] == "occupied" and STATE["true_z"] == 140 and STATE["started"] == []
+    assert jobs.state("job-1")["waiting_bed"] == "occupied, stopped" and STATE["true_z"] == 140 and STATE["started"] == []
     daemon.command("go", "job-1")
     daemon.tick()
     assert jobs.state("job-1")["state"] == "printing" and STATE["true_z"] == 140  # his word: nothing more is raised

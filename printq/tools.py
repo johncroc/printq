@@ -227,16 +227,19 @@ def check_bed(job_id: str) -> dict:
     checks.append(result)
     jobs.update(job_id, bed_checks=checks[-MAX_CHECKS:])
     if result["verdict"] == "clear":
-        jobs.transition(job_id, "bed_ok", bed=result, waiting_bed="")
+        jobs.transition(job_id, "bed_ok", bed=result, waiting_bed="", bed_answered=False)
         return {"verdict": "clear", "reason": result["reason"], "next": "upload_job"}
-    # Not clear: the job keeps its place. An object on the bed ends the looking until the operator says
-    # what the photo shows: no later frame overrules a sighting. (`occupied_recheck_sec` in the printer's
-    # configuration brings back the look every so often, for a bed that is cleared without a word.)
-    # A check that could not tell looks again by itself. The operator hears about either once per wait
-    # (and again if the answer changes kind), not every time.
+    # Not clear: the job keeps its place and the queue looks again by itself. A bed that still holds the
+    # last print is the ordinary case: it is cleared without a word, and the next look finds it clear.
+    # Once the operator has answered a photo of this bed (/raise, /clear) and the check sees an object
+    # again, the looking ends until they say what it is: no later frame overrules that sighting. The
+    # queue cannot tell a finished part from anything else on the bed; their answer is what tells the
+    # two waits apart. The operator hears once per wait (and again if the answer changes kind).
     occupied = result["verdict"] == "occupied"
-    again = int(cfg.get("occupied_recheck_sec", 0) if occupied else cfg.get("recheck_sec", 300))
-    if st.get("waiting_bed") != result["verdict"]:
+    stopped = occupied and bool(st.get("bed_answered"))
+    again = 0 if stopped else int(cfg.get("recheck_sec", 300))
+    kind = "occupied, stopped" if stopped else result["verdict"]
+    if st.get("waiting_bed") != kind:
         n = result["n"]
         where = f" with the bed at about Z={result['z']:g}" if result.get("z") is not None else ""
         looking = (f"Looking again every {again // 60} min; it goes ahead by itself once the bed is seen clear."
@@ -245,7 +248,7 @@ def check_bed(job_id: str) -> dict:
                   f"again. " if _raises(cfg) else "")
         clear = ("it is clear in this photo (recorded as the check's mistake): carry on up and start by itself"
                  if _raises(cfg) else "it was already clear in this photo (recorded as the check's mistake)")
-        sent = notify.send(("🛑 Bed check stopped" if occupied else "⏳ Waiting")
+        sent = notify.send(("🛑 Bed check stopped" if stopped else "⏳ Waiting")
                            + f" [{job_id}] {t['title']} on {t['printer']} (check {n})\n"
                            + ("the check sees something on the bed" if occupied
                               else "the camera could not tell whether the bed is clear")
@@ -255,7 +258,7 @@ def check_bed(job_id: str) -> dict:
                            result.get("frame"), printer=t["printer"])
         if sent:
             remember_message(job_id, n, sent)
-    jobs.update(job_id, bed=result, waiting_bed=result["verdict"],
+    jobs.update(job_id, bed=result, waiting_bed=kind,
                 next_try=time.time() + (again or UNTIL_TOLD))
     return {"verdict": result["verdict"], "reason": result["reason"],
             "next": "do not upload or start, and do not escalate: the operator has been told and "
