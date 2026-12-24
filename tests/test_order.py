@@ -136,3 +136,78 @@ def test_reprint_is_recognised_by_contents_then_by_path(shop, tmp_path):
     assert jobs.last_print_of(sha="0" * 64, path=str(model))["match"] == "same path"
     assert jobs.last_print_of(sha="0" * 64, path="/elsewhere/part.stl", name="part.stl")["match"] == "same name"
     assert jobs.last_print_of(sha="0" * 64, path="/elsewhere/other.stl", name="other.stl") is None
+
+
+def marked(job_id, minute, **state):
+    """A queued job marked to wait for a newly loaded spool, any colour."""
+    queued(job_id, None, "ASA", minute=minute, **state)
+    path = config.JOBS / job_id / "ticket.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "new_spool": True}))
+
+
+def test_a_job_marked_for_a_new_spool_waits_until_another_spool_is_loaded(shop, monkeypatch):
+    jobs.update("job-1", held=True)
+    queued("dragon-1", None, "ASA", minute=1)
+    marked("dragon-2", 2)
+    marked("dragon-3", 3)
+    said = []
+    monkeypatch.setattr(daemon.notify, "send", lambda text, photo=None, **kw: said.append(text))
+    monkeypatch.setattr(moonraker, "spool", lambda cfg: BLACK)
+    daemon.tick()
+    assert jobs.state("dragon-1")["state"] == "printing" and jobs.state("dragon-1")["spool_id"] == 7
+    jobs.transition("dragon-1", "done")
+    fake_printer.STATE.update(state="standby", gcode=[])
+    daemon.tick()
+    jobs.update("dragon-2", next_try=0)
+    daemon.tick()
+    assert jobs.state("dragon-2")["state"] == "queued" and fake_printer.STATE["gcode"] == []  # the bed is left alone
+    asked = [s for s in said if "Spool change [dragon-2]" in s]
+    assert len(asked) == 1 and "spool 7" in asked[0] and "Load the next spool" in asked[0]
+    monkeypatch.setattr(moonraker, "spool", lambda cfg: RED)  # the operator changes the spool: that is the go-ahead
+    jobs.update("dragon-2", next_try=0)
+    daemon.tick()
+    assert jobs.state("dragon-2")["state"] == "printing" and jobs.state("dragon-2")["spool_id"] == 9
+    jobs.transition("dragon-2", "done")
+    fake_printer.STATE.update(state="standby")
+    daemon.tick()
+    assert jobs.state("dragon-3")["state"] == "queued"  # red again is not a new spool for the third
+    assert "spool 9" in jobs.state("dragon-3")["waiting_spool"]
+
+
+def test_a_new_spool_job_asks_when_there_is_nothing_to_compare_with_and_go_answers(shop, monkeypatch):
+    jobs.update("job-1", held=True)
+    marked("dragon-2", 2)
+    monkeypatch.setattr(moonraker, "spool", lambda cfg: BLACK)
+    daemon.tick()
+    st = jobs.state("dragon-2")
+    assert st["state"] == "queued" and "no record of the spool" in st["waiting_spool"]
+    monkeypatch.setattr(moonraker, "spool", lambda cfg: None)  # nor when the printer has no spool tracking
+    jobs.update("dragon-2", next_try=0)
+    daemon.tick()
+    assert "no spool is recorded" in jobs.state("dragon-2")["waiting_spool"]
+    daemon.command("go", "dragon-2")
+    daemon.tick()
+    assert jobs.state("dragon-2")["state"] == "printing"
+
+
+def test_an_unmarked_job_does_not_care_which_spool_and_the_mark_must_be_true_or_false(shop, monkeypatch, tmp_path):
+    jobs.update("job-1", held=True)
+    queued("dragon-1", None, "ASA", minute=1)
+    queued("dragon-2", None, "ASA", minute=2)
+    monkeypatch.setattr(moonraker, "spool", lambda cfg: BLACK)
+    daemon.tick()
+    jobs.transition("dragon-1", "done")
+    fake_printer.STATE.update(state="standby")
+    daemon.tick()
+    assert jobs.state("dragon-2")["state"] == "printing"
+    gcode = tmp_path / "part.gcode"
+    gcode.write_text("; test\n")
+    ticket = {"kind": "gcode", "title": "t", "printer": "p1", "file": str(gcode)}
+    assert jobs.validate_ticket({**ticket, "new_spool": True})["new_spool"] is True
+    assert jobs.validate_ticket(ticket)["new_spool"] is False
+    try:
+        jobs.validate_ticket({**ticket, "new_spool": "yes"})
+    except jobs.JobError as exc:
+        assert "true or false" in str(exc)
+    else:
+        raise AssertionError("a new_spool that is not true or false was accepted")

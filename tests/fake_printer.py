@@ -47,7 +47,8 @@ class Handler(BaseHTTPRequestHandler):
         elif url.path == "/server/webcams/list":
             self.reply({"result": {"webcams": [{"name": "cam", "snapshot_url": f"http://{self.headers['Host']}/snapshot"}]}})
         elif url.path == "/snapshot":
-            self.reply(STATE["frame"], ctype="image/jpeg")
+            # a test may put a function here: a camera whose picture depends on where the bed is
+            self.reply(STATE["frame"]() if callable(STATE["frame"]) else STATE["frame"], ctype="image/jpeg")
         elif url.path == "/server/spoolman/spool_id":
             self.reply({"result": {"spool_id": None}})
         elif url.path == "/server/history/list":
@@ -81,14 +82,24 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply({"error": {"code": 400, "message": "Unknown command: FAIL"}}, 400)
             if "CANCEL=1" in script:  # the cool-down macro's own stop
                 STATE["cooldown"] = None
+            relative = False
             for line in script.split("\n"):
                 words = {w[0]: w[1:].lstrip("=") for w in line.split()[1:]}
-                if line.startswith("G1 Z"):  # relative move, as the bed check sends it
-                    STATE["position"][2] += float(line.split()[1][1:])
+                if line in ("G90", "G91"):
+                    relative = line == "G91"
+                elif line.startswith("G1 Z"):
+                    by = float(line.split()[1][1:])
+                    if not relative:  # an absolute move, as the sweep sends it: only with Z homed
+                        by -= STATE["position"][2]
+                    STATE["position"][2] += by
                     # where the bed really is, which Klipper only knows while Z is homed
-                    STATE["true_z"] = STATE.get("true_z", 0.0) + float(line.split()[1][1:])
-                elif line.startswith("G28"):  # X/Y homing as the bed check sends it; Z would be a bug
-                    STATE["homed"] = "".join(sorted(set(STATE["homed"]) | {a.lower() for a in "XYZ" if a in line[3:]}))
+                    if not STATE.get("stuck"):  # a bed that does not move when told to
+                        STATE["true_z"] = STATE.get("true_z", 0.0) + by
+                elif line.startswith("G28"):  # the bed check homes X and Y only; a bare G28 (the sweep) homes all
+                    axes = {a.lower() for a in "XYZ" if a in line[3:]} or set("xyz")
+                    STATE["homed"] = "".join(sorted(set(STATE["homed"]) | axes))
+                    if "z" in axes:
+                        STATE["true_z"] = STATE["position"][2]
                 elif line.startswith("G1 X"):
                     STATE["position"][:2] = [float(words["X"]), float(words["Y"])]
                 elif line.startswith("SET_KINEMATIC_POSITION"):

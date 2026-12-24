@@ -8,7 +8,7 @@ import sys
 import urllib.request
 from pathlib import Path
 
-from . import bedcheck, config, daemon, jobs, moonraker
+from . import bedcheck, config, daemon, jobs, moonraker, sweep
 
 
 def doctor() -> int:
@@ -67,11 +67,14 @@ def main() -> None:
                        ("release", "undo hold"), ("drop", "remove a job"),
                        ("reprint", "queue an earlier job again, as it was: another copy"), ("retry", "run the failed step again"),
                        ("go", "you checked the bed yourself: start it"),
-                       ("clear", "like go, and check N's photo (default the last) already showed a clear bed"),
+                       ("clear", "check N's photo (default the last) already showed a clear bed: where the bed is "
+                                 "raised for the check it carries on up and then starts, elsewhere it starts"),
+                       ("raise", "nothing is in the way in check N's photo (default the last): raise the bed a "
+                                 "step and look again"),
                        ("occupied", "the bed holds something: label check N (default the last), stop a start it allowed")):
         sp = sub.add_parser(name, help=text)
         sp.add_argument("job_id")
-        if name in ("clear", "occupied"):
+        if name in ("clear", "occupied", "raise"):
             sp.add_argument("note", nargs="?", default="", metavar="N", help="the bed check's number, from its message")
     ds = sub.add_parser("dataset", help="bed frames and labels collected; with a file name, write the manifest (CSV)")
     ds.add_argument("manifest", nargs="?")
@@ -81,6 +84,11 @@ def main() -> None:
         oc.add_argument("note", nargs="*")
     bc = sub.add_parser("bedcheck", help="run the bed check on a printer now (may move the bed into view)")
     bc.add_argument("printer")
+    sw = sub.add_parser("sweep", help="make a printer's library of clear-bed frames by height (homes the printer "
+                                      "and moves the bed through all of its travel: empty bed, operator present)")
+    sw.add_argument("printer")
+    sw.add_argument("--bed-is-empty", action="store_true", help="you looked: nothing is on the bed")
+    sw.add_argument("--step", type=float, default=5.0, help="millimetres between frames (default 5)")
     args = ap.parse_args()
 
     try:
@@ -101,6 +109,8 @@ def main() -> None:
             sys.exit(1 if doctor() else 0)
         elif args.cmd == "bedcheck":
             print(json.dumps(bedcheck.check(config.printer(args.printer)), indent=1))
+        elif args.cmd == "sweep":
+            sweep.run(config.printer(args.printer), args.bed_is_empty, args.step)
         elif args.cmd == "dataset":
             if args.manifest:
                 import csv
@@ -116,9 +126,9 @@ def main() -> None:
             print(daemon.safe_command("util", f"{args.days} {args.printer}"))
         else:
             note = getattr(args, "note", [])
-            note = [note] if isinstance(note, str) else note  # clear/occupied take one check number
+            note = [note] if isinstance(note, str) else note  # clear/occupied/raise take one check number
             print(daemon.safe_command(args.cmd, " ".join([getattr(args, "job_id", ""), *note]).strip()))
-    except (jobs.JobError, config.ConfigError, moonraker.PrinterError, ValueError) as exc:
+    except (jobs.JobError, config.ConfigError, moonraker.PrinterError, sweep.SweepError, ValueError) as exc:
         sys.exit(f"printq: {exc}")
 
 

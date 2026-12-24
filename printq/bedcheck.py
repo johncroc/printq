@@ -486,7 +486,9 @@ def check(cfg: dict, job_id: str = "", vouched: str = "") -> dict:
                     if not real and anchor is None:
                         anchor = (shape["z"], steps)
                     z_est = min(shape["z"], counted if counted is not None else shape["z"])
-                at_top = z_est is not None and z_est - step < top
+                # The outline is read to the nearest library frame, so the bed may be half a library step
+                # higher than it says: the last raise is given up that much early.
+                at_top = z_est is not None and z_est - step < top + lib.step / 2
                 if vouch and view in ("object", "unsure") and (not at_top or vouch == "clear"):
                     how = f"raise (the operator saw {vouch.replace('_', ' ')} in the last check's photo)"
                     view, description = "bed_partial", f"the operator called the bed in this state {vouch} " \

@@ -40,6 +40,7 @@ ENTER = 10         # silhouette blocks below which the bed is not in view
 FIT = 30           # blocks a silhouette may differ from a library one and still be that height ...
 FIT_SHARE = 0.03   # ... plus this share of the library silhouette
 TIE = 8            # library frames this close to the best fit are equally good: see Library.read
+PROUD = 5          # silhouette blocks more than one block outside the library's that mean something stands there
 SCENE = 250        # changed blocks away from the bed above which the chamber itself looks different
 
 
@@ -89,6 +90,12 @@ def silhouette(jpeg: bytes, background: tuple) -> tuple[np.ndarray, int] | None:
     return bed, int((grid & ~bed).sum())
 
 
+def _grown(shape: np.ndarray) -> np.ndarray:
+    """The silhouette with one block added all round."""
+    wide = np.pad(shape, 1)
+    return np.logical_or.reduce([wide[1 + dy:1 + dy + GH, 1 + dx:1 + dx + GW] for dy in (-1, 0, 1) for dx in (-1, 0, 1)])
+
+
 class LibraryError(ValueError):
     pass
 
@@ -109,7 +116,7 @@ class Library:
     def __init__(self, path: Path):
         try:
             index = json.loads((path / "index.json").read_text())
-            self.path, self.id = path, index.get("made", "")
+            self.path, self.id, self.step = path, index.get("made", ""), float(index.get("step") or 0)
             self.frames = sorted(((float(f["z"]), path / f["file"]) for f in index["frames"]), reverse=True)
             self.background = _features((path / index["background"]).read_bytes())
             self.shapes = []
@@ -159,9 +166,13 @@ class Library:
         best = min(f[0] for f in fits)
         near = [f for f in fits if f[0] <= best + TIE]
         off, z, shape = min(near, key=lambda f: abs(f[1] - expect) if expect is not None else f[1])
-        out.update(z=z, off=off, above=int((bed & ~shape).sum()), missing=int((shape & ~bed).sum()))
-        if off > FIT + FIT_SHARE * shape.sum():
-            what = "something stands outside it" if out["above"] > out["missing"] else "part of it is hidden or missing"
+        # A bed a little higher or lower than the library frame moves its edge by a fraction of a block.
+        # A silhouette that stands whole blocks above that edge has something on it.
+        proud = int((bed & ~_grown(shape)).sum())
+        out.update(z=z, off=off, above=int((bed & ~shape).sum()), missing=int((shape & ~bed).sum()), proud=proud)
+        if off > FIT + FIT_SHARE * shape.sum() or proud >= PROUD:
+            what = ("something stands outside it" if proud >= PROUD or out["above"] > out["missing"]
+                    else "part of it is hidden or missing")
             return {**out, "state": "unknown",
                     "reason": f"the bed's outline fits no clear-bed frame in the library (nearest is Z={z:g}, "
                               f"{off} blocks apart: {what})"}
