@@ -143,7 +143,6 @@ def announce_job(job_id: str, note: str = "") -> dict:
 
 
 MAX_CHECKS = 50  # camera checks kept per job for the operator's labels
-UNTIL_TOLD = 10 * 365 * 86400  # seconds: a job that waits for the operator's word, not for a time
 
 
 def _raises(cfg: dict) -> bool:
@@ -227,28 +226,24 @@ def check_bed(job_id: str) -> dict:
     checks.append(result)
     jobs.update(job_id, bed_checks=checks[-MAX_CHECKS:])
     if result["verdict"] == "clear":
-        jobs.transition(job_id, "bed_ok", bed=result, waiting_bed="", bed_answered=False)
+        jobs.transition(job_id, "bed_ok", bed=result, waiting_bed="")
         return {"verdict": "clear", "reason": result["reason"], "next": "upload_job"}
-    # Not clear: the job keeps its place and the queue looks again by itself. A bed that still holds the
-    # last print is the ordinary case: it is cleared without a word, and the next look finds it clear.
-    # Once the operator has answered a photo of this bed (/raise, /clear) and the check sees an object
-    # again, the looking ends until they say what it is: no later frame overrules that sighting. The
-    # queue cannot tell a finished part from anything else on the bed; their answer is what tells the
-    # two waits apart. The operator hears once per wait (and again if the answer changes kind).
+    # Not clear: the job keeps its place and the queue looks again by itself, for as long as it takes.
+    # A queued job is always being tried; a bed that is occupied or cannot be judged only holds it.
+    # Within one check an object ends the raising and no later frame overrules it; the next check
+    # starts afresh. The operator hears once per wait (and again if the answer changes kind).
     occupied = result["verdict"] == "occupied"
-    stopped = occupied and bool(st.get("bed_answered"))
-    again = 0 if stopped else int(cfg.get("recheck_sec", 300))
-    kind = "occupied, stopped" if stopped else result["verdict"]
-    if st.get("waiting_bed") != kind:
+    again = int(cfg.get("recheck_sec", 300))
+    if st.get("waiting_bed") != result["verdict"]:
         n = result["n"]
         where = f" with the bed at about Z={result['z']:g}" if result.get("z") is not None else ""
-        looking = (f"Looking again every {again // 60} min; it goes ahead by itself once the bed is seen clear."
-                   if again else "Nothing moves and nothing is looked at again until you answer.")
+        looking = (f"Looking again every {again // 60} min; nothing moves while a photo shows an object, and the "
+                   "job goes ahead by itself once the bed is seen clear.")
         raise_ = (f"/raise_{job_id}_{n} = nothing is in the way in this photo: raise the bed a step and look "
                   f"again. " if _raises(cfg) else "")
         clear = ("it is clear in this photo (recorded as the check's mistake): carry on up and start by itself"
                  if _raises(cfg) else "it was already clear in this photo (recorded as the check's mistake)")
-        sent = notify.send(("🛑 Bed check stopped" if stopped else "⏳ Waiting")
+        sent = notify.send("⏳ Waiting"
                            + f" [{job_id}] {t['title']} on {t['printer']} (check {n})\n"
                            + ("the check sees something on the bed" if occupied
                               else "the camera could not tell whether the bed is clear")
@@ -258,12 +253,10 @@ def check_bed(job_id: str) -> dict:
                            result.get("frame"), printer=t["printer"])
         if sent:
             remember_message(job_id, n, sent)
-    jobs.update(job_id, bed=result, waiting_bed=kind,
-                next_try=time.time() + (again or UNTIL_TOLD))
+    jobs.update(job_id, bed=result, waiting_bed=result["verdict"], next_try=time.time() + again)
     return {"verdict": result["verdict"], "reason": result["reason"],
-            "next": "do not upload or start, and do not escalate: the operator has been told and "
-                    + (f"the queue will look at the bed again in {again // 60} minutes" if again
-                       else "the job waits for their answer") + ". Stop here"}
+            "next": f"do not upload or start, and do not escalate: the operator has been told and the queue "
+                    f"will look at the bed again in {again // 60} minutes. Stop here"}
 
 
 def upload_job(job_id: str) -> dict:
