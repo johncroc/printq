@@ -43,6 +43,7 @@ The job number is assigned at submit, not when the blank ticket is handed out, s
 | `model` | yes | STL, 3MF or STEP. Its SHA-256 is recorded at submit; if the file changes afterwards the job refuses to slice |
 | `presets` | yes | A preset set: a directory holding `machine.json`, `process.json`, `filament.json`. Relative names resolve against the printer's `presets_root` |
 | `material` | no | Checked against the filament preset, and against the loaded spool before starting |
+| `new_spool` | no | `true`: wait until a spool other than the one the last print on this printer started with is the active spool, then go ahead by itself. For a run of one part in several colours without naming them. `/go` prints with what is loaded |
 | `filament` | no | The exact filament, as Spoolman knows it: `{"id": 12, "label": "Maker ASA Black"}`. The job waits until a spool of it is loaded, and the queue groups jobs by it to save spool changes (see [the print desk](desk.md)) |
 | `copies` | no | Number of copies to arrange on the plate (default 1) |
 | `overrides` | no | OrcaSlicer settings to change for this job only. Keys are Orca's own setting names |

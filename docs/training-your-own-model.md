@@ -15,7 +15,7 @@ Every frame the bed check takes is saved under `$PRINTQ_DATA/dataset/<printer>/`
  "job": "j12", "x": 202.0, "y": 264.0, "z": 99.7, "homed": "xyz", "last_file": "bracket.gcode"}
 ```
 
-Each row also carries `check` (the bed check the frame belongs to), `step` (how many raises had been made), `bed_row` and `bed_target` (where the bed's far edge is in the frame, and where it is at inspection height), `last_height` (height of the last print, when known) and `refs` (a fingerprint of the reference frames, which changes when the camera is moved and the references are retaken).
+Each row also carries `check` (the bed check the frame belongs to), `step` (how many raises had been made), `outcome` (what the check did about the frame: `raise`, `clear`, `occupied`, `cannot_tell`, `parked the toolhead`), `shape` and `z_counted` (on a printer with a clear-bed library: what the bed's outline said, and the height by count), `bed_row` and `bed_target` (where the bed's far edge is in the frame, and where it is at inspection height), `last_height` (height of the last print, when known) and `refs` (a fingerprint of the reference frames, which changes when the camera is moved and the references are retaken).
 
 ## Labels
 
@@ -32,6 +32,7 @@ A row with a `check` applies to every frame of that check; a row with only a `fr
 | Source | When it is written | Label | How far to trust it |
 |---|---|---|---|
 | `operator` | `/clear ID`: the bed was already clear in the photo the check sent | `clear`, for the check | You looked. These are the judge's false alarms, the most useful frames there are. |
+| `operator` | `/raise ID`: nothing was in the way of raising the bed in the photo the check stopped on | `no_obstruction`, for that frame | You looked. It says the frame shows no object, not that the bed is clear. |
 | `operator` | `/occupied ID`: the photo is right, or the check called an occupied bed clear | `occupied`, for the check | You looked. If the check had said clear, the job is also put on hold. |
 | `operator` | `/go ID` or `/clear ID` | `clear`, for one fresh frame taken at that moment | You looked. The bed may be low or out of view in it. |
 | `print_end` | a print printq started has finished | `occupied`, for one frame | Certain: the part is there. |

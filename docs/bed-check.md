@@ -92,7 +92,11 @@ The limits, each of which ends the procedure with `cannot_tell`:
   "settle_sec": 2,
   "unknown_position": "home_xy",
   "park_reference": "reference/printer-1-park.jpg",
-  "clear_reference": "reference/printer-1-clear.jpg"
+  "clear_reference": "reference/printer-1-clear.jpg",
+  "library": "library/printer-1",
+  "top_z": 5,
+  "height_tolerance": 12,
+  "light_on_gcode": "SET_LED LED=chamber WHITE=1"
 }
 ```
 
@@ -111,6 +115,42 @@ To make a reference, park the toolhead, check the frame by eye, and copy it from
 `clear_reference` names a frame from the same camera with the bed at inspection height and nothing on it. Take it near the top of the travel, where the camera sees the whole plate. The judge is shown it beside the live frame, told that this surface is the bed, and asked to report anything on the bed that the reference does not show. It answers `bed_clear` only when the live frame shows about as much of the bed as the reference does.
 
 Without it, the rear corner of the bed entering at the bottom of the frame can be taken for a flat part rising into view, most easily when the plate is brightly coloured.
+
+## The clear-bed library: height from the bed's outline
+
+The two reference frames tie the check to one plate: the far edge is found by the bed's colour, and the bed stops at the one height the clear reference was taken at. A printer with `"library"` in its `inspect` section is checked differently.
+
+The camera does not move, so an empty bed at a given height always covers the same part of the frame, whatever plate is on it. The library holds one frame of the empty bed for every few millimetres of travel, and one of the chamber with the bed out of view. Make it once, with the bed empty and yourself at the printer:
+
+```bash
+printq sweep <printer> --bed-is-empty
+```
+
+This homes the printer (`sweep_home_gcode`, default `G28`), parks the toolhead at `park_xy`, lowers the bed to the bottom (`sweep_bottom_z`, default the Z limit Klipper reports less 1 mm) and brings it up 5 mm at a time (`--step`) to `top_z`, with a frame at each stop. A sweep whose frames cannot serve (dark chamber, bed in view at the bottom) leaves the library in use as it was. Sweep again whenever the camera is moved. Any plate will do; one as dark as the chamber behind it shows no outline.
+
+With a library, each frame of a check is compared with the background block by block. The test ignores exposure and colour. The changed blocks that reach the bottom edge of the frame are the bed's silhouette, and the library frame it fits gives the bed's height. Then:
+
+1. The judge is shown the library's empty bed at that height beside the live frame, and told to go by shape, not colour.
+2. The first frame judged `object` ends the check with `occupied`. There is no confirming raise, and no later frame overrules it.
+3. `unsure`, a frame that does not show the known chamber, and a silhouette that fits no library frame or stands more than a block outside one all end in `cannot_tell`.
+4. The height is also counted: from the first frame the outline gave a height, each raise takes one `step` off. Outline and count have to agree within `height_tolerance` (default 12 mm), or the check ends in `cannot_tell`. With Z homed the count is Klipper's own. This is what notices a bed that did not move, and a part whose top was taken for the bed.
+5. Otherwise the bed rises one step, as long as that leaves it at or below `top_z` (default 5; half a library step is kept in hand). A bed that cannot rise further and has been judged free of objects in every frame is `clear`.
+6. While the bed is still out of view the raises are counted too: the library knows how far below the frame the bed can be, and a camera that keeps showing an empty chamber cannot take the bed to the top.
+
+The toolhead guards are those of the list above. The camera has to show the toolhead parked once per check, before the first raise, since only the bed moves after that. `stop_z` and `object_margin` do not apply.
+
+`light_on_gcode`, with or without a library, is sent at the start of every check: a dark chamber cannot be judged.
+
+What the outline cannot show is a flat part lying inside it. That stays the judge's to see.
+
+## When the check does not say clear
+
+| Verdict | What the queue does | What you can answer |
+|---|---|---|
+| `occupied` | Nothing moves and nothing is looked at again until you answer. `occupied_recheck_sec` in the printer's settings brings back a look every so often, for a bed you clear without a word | `/go` the bed is clear now: start. `/raise` nothing is in the way in this photo: raise the bed one step and look again. `/clear` the bed is clear in this photo: carry on. `/occupied` the photo is right |
+| `cannot_tell` | Looks again every `recheck_sec` (default 300) | The same |
+
+`/raise` and `/clear` speak for the photo the check stopped on, and so for the first frame of the next check, which shows the same bed. `/raise` lets the bed come up one step past it; every frame after that is judged afresh, and the check carries on by itself until it sees something or the bed is at the top. `/clear` does the same and, when the bed is already at the top, is the verdict. Neither starts a print by itself on a `raise_bed` printer: `/go` does. On a `static` printer `/clear` starts the job as `/go` does, and `/raise` has no meaning.
 
 ## Start modes
 
